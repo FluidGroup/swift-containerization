@@ -16,5 +16,9 @@ let package = Package(
   ],
   targets: [
     .target(name: "Containerization"),
+    .testTarget(
+      name: "ContainerizationTests",
+      dependencies: ["Containerization"]
+    ),
   ]
 )
