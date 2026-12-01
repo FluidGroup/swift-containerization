@@ -205,7 +205,7 @@ struct PersistentContainerStoreTests {
     try Data().write(to: foreign.appending(path: ".removal-marker"))
 
     try store.markAsRemoval(removed.id)
-    let failures = await store.removeMarkedContainers()
+    let failures = try await store.removeMarkedContainers()
 
     #expect(failures.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: removed.directory.path))
@@ -225,7 +225,7 @@ struct PersistentContainerStoreTests {
     try store.markAsRemoval(context.id)
 
     try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.path)
-    let failures = await store.removeMarkedContainers()
+    let failures = try await store.removeMarkedContainers()
 
     #expect(Array(failures.keys) == [context.id])
     #expect(throws: PersistentContainerStore.Error.markedAsRemoval(context.id)) {
@@ -233,18 +233,29 @@ struct PersistentContainerStoreTests {
     }
 
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
-    let retryFailures = await store.removeMarkedContainers()
+    let retryFailures = try await store.removeMarkedContainers()
 
     #expect(retryFailures.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: context.directory.path))
   }
 
   @Test
-  func removalWithoutARootDoesNothing() async {
-    let failures = await store.removeMarkedContainers()
+  func removalWithoutARootDoesNothing() async throws {
+    let failures = try await store.removeMarkedContainers()
 
     #expect(failures.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: root.path))
+  }
+
+  @Test
+  func removalReportsARootItCannotInspect() async throws {
+    defer { removeRoot() }
+    try FileManager.default.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data().write(to: root)
+
+    await #expect(throws: CocoaError.self) {
+      try await store.removeMarkedContainers()
+    }
   }
 
   private func removeRoot() {

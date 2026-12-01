@@ -112,11 +112,12 @@ public struct PersistentContainerStore: Sendable {
   /// Deletes every container marked for removal. Call it at launch; it runs off the caller's actor.
   ///
   /// Returns the containers that could not be deleted. They stay marked, so the next call retries them.
+  /// Throws when the root cannot be inspected, in which case nothing was deleted.
   @discardableResult
-  public func removeMarkedContainers() async -> [ContainerID: any Swift.Error] {
+  public func removeMarkedContainers() async throws -> [ContainerID: any Swift.Error] {
     var failures: [ContainerID: any Swift.Error] = [:]
 
-    for id in (try? ids(matching: .markedContainer)) ?? [] {
+    for id in try ids(matching: .markedContainer) {
       do {
         try removeMarkedContainer(id)
       } catch {
