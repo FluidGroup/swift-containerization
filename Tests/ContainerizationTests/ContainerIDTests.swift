@@ -36,13 +36,12 @@ struct ContainerIDTests {
   }
 
   @Test
-  func idsThatDifferOnlyInCaseAreEqual() throws {
+  func idsThatDifferOnlyInCaseAreDistinct() throws {
     let lower = try ContainerID("session")
     let upper = try ContainerID("SESSION")
 
-    #expect(lower == upper)
-    #expect(Set([lower, upper]).count == 1)
-    #expect(upper.rawValue == "SESSION")
+    #expect(lower != upper)
+    #expect(Set([lower, upper]).count == 2)
   }
 
   @Test

@@ -3,8 +3,8 @@ import Foundation
 /// Names one container. The raw value is used verbatim as the container's directory name.
 ///
 /// A valid ID is 1 to 255 ASCII letters, digits, `-`, `_`, or `.`, and does not start
-/// with `.`. Two IDs that differ only in letter case are equal, because they name the
-/// same directory on a case-insensitive volume.
+/// with `.`. IDs compare by their exact spelling. On a case-insensitive volume, two IDs
+/// that differ only in letter case name the same directory, so issue IDs in one spelling.
 public struct ContainerID: Hashable, Sendable, Codable, CustomStringConvertible {
 
   public enum ValidationError: Swift.Error, Equatable {
@@ -50,14 +50,6 @@ public struct ContainerID: Hashable, Sendable, Codable, CustomStringConvertible 
   /// Issues a new ID backed by a random UUID.
   public static func random() -> ContainerID {
     .init(UUID())
-  }
-
-  public static func == (lhs: ContainerID, rhs: ContainerID) -> Bool {
-    lhs.rawValue.lowercased() == rhs.rawValue.lowercased()
-  }
-
-  public func hash(into hasher: inout Hasher) {
-    hasher.combine(rawValue.lowercased())
   }
 
   public func encode(to encoder: any Encoder) throws {
