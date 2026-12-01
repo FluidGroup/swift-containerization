@@ -240,6 +240,24 @@ struct PersistentContainerStoreTests {
   }
 
   @Test
+  func anUnreadableContainerDoesNotBlockOtherRemovals() async throws {
+    defer { removeRoot() }
+    let unreadable = try store.create(.random())
+    let marked = try store.create(.random())
+    try store.markAsRemoval(marked.id)
+
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadable.directory.path)
+    defer {
+      try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: unreadable.directory.path)
+    }
+    let failures = try await store.removeMarkedContainers()
+
+    #expect(Array(failures.keys) == [unreadable.id])
+    #expect(!FileManager.default.fileExists(atPath: marked.directory.path))
+    #expect(FileManager.default.fileExists(atPath: unreadable.directory.path))
+  }
+
+  @Test
   func removalWithoutARootDoesNothing() async throws {
     let failures = try await store.removeMarkedContainers()
 

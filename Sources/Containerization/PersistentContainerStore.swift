@@ -90,7 +90,7 @@ public struct PersistentContainerStore: Sendable {
   ///
   /// A missing root is an empty inventory. An unreadable root throws.
   public func list() throws -> [ContainerID] {
-    try ids(matching: .container)
+    try candidateIDs().filter { try entry(for: $0) == .container }
   }
 
   /// Marks a container for removal. Its data stays in place until `removeMarkedContainers()` runs.
@@ -111,14 +111,17 @@ public struct PersistentContainerStore: Sendable {
 
   /// Deletes every container marked for removal. Call it at launch; it runs off the caller's actor.
   ///
-  /// Returns the containers that could not be deleted. They stay marked, so the next call retries them.
-  /// Throws when the root cannot be inspected, in which case nothing was deleted.
+  /// Returns the containers that could not be inspected or deleted; the next call retries them.
+  /// Throws when the root cannot be read, in which case nothing was deleted.
   @discardableResult
   public func removeMarkedContainers() async throws -> [ContainerID: any Swift.Error] {
     var failures: [ContainerID: any Swift.Error] = [:]
 
-    for id in try ids(matching: .markedContainer) {
+    for id in try candidateIDs() {
       do {
+        guard try entry(for: id) == .markedContainer else {
+          continue
+        }
         try removeMarkedContainer(id)
       } catch {
         failures[id] = error
@@ -140,7 +143,8 @@ public struct PersistentContainerStore: Sendable {
     try FileManager.default.removeItem(at: directory)
   }
 
-  private func ids(matching expected: Entry) throws -> [ContainerID] {
+  /// The valid ID names directly under the root. A missing root is an empty inventory.
+  private func candidateIDs() throws -> [ContainerID] {
     let names: [String]
     do {
       names = try FileManager.default.contentsOfDirectory(atPath: rootDirectory.path)
@@ -148,12 +152,7 @@ public struct PersistentContainerStore: Sendable {
       return []
     }
 
-    return try names.sorted().compactMap { name in
-      guard let id = try? ContainerID(name), try entry(for: id) == expected else {
-        return nil
-      }
-      return id
-    }
+    return names.sorted().compactMap { try? ContainerID($0) }
   }
 
   private func entry(for id: ContainerID) throws -> Entry {
