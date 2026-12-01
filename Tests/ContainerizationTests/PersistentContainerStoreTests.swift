@@ -242,8 +242,8 @@ struct PersistentContainerStoreTests {
   @Test
   func anUnreadableContainerDoesNotBlockOtherRemovals() async throws {
     defer { removeRoot() }
-    let unreadable = try store.create(.random())
-    let marked = try store.create(.random())
+    let unreadable = try store.create(ContainerID("a-unreadable"))
+    let marked = try store.create(ContainerID("b-marked"))
     try store.markAsRemoval(marked.id)
 
     try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadable.directory.path)
