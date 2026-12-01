@@ -169,10 +169,20 @@ public struct PersistentContainerStore: Sendable {
       return .foreign
     }
 
-    if FileManager.default.fileExists(atPath: removalMarker(for: id).path) {
+    if try isRemovalMarkerPresent(for: id) {
       return .markedContainer
     } else {
       return .container
+    }
+  }
+
+  /// Only an empty regular file counts, so application data that happens to use the reserved name authorizes nothing.
+  private func isRemovalMarkerPresent(for id: ContainerID) throws -> Bool {
+    do {
+      let attributes = try FileManager.default.attributesOfItem(atPath: removalMarker(for: id).path)
+      return attributes[.type] as? FileAttributeType == .typeRegular && attributes[.size] as? Int == 0
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      return false
     }
   }
 

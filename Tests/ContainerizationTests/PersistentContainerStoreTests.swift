@@ -163,6 +163,24 @@ struct PersistentContainerStoreTests {
   }
 
   @Test
+  func applicationDataAtTheMarkerNameDoesNotAuthorizeRemoval() async throws {
+    defer { removeRoot() }
+    let file = try store.create(.random())
+    let directory = try store.create(.random())
+    try Data([1]).write(to: file.directory.appending(path: ".removal-marker"))
+    try FileManager.default.createDirectory(
+      at: directory.directory.appending(path: ".removal-marker"),
+      withIntermediateDirectories: false
+    )
+
+    let failures = try await store.removeMarkedContainers()
+
+    #expect(failures.isEmpty)
+    #expect(try Set(store.list()) == [file.id, directory.id])
+    #expect(try store.load(file.id) == file)
+  }
+
+  @Test
   func markingAMissingContainerFails() {
     let id = ContainerID.random()
 
