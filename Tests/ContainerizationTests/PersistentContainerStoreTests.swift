@@ -4,80 +4,233 @@ import Testing
 
 struct PersistentContainerStoreTests {
 
+  private let root: URL
+  private let store: PersistentContainerStore
+
+  init() {
+    self.root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    self.store = PersistentContainerStore(rootDirectory: root)
+  }
+
   @Test
   func reopensStoredDataAndSeparatesContainerIDs() throws {
-    let root = temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = PersistentContainerStore(rootDirectory: root)
-    let id = UUID()
+    defer { removeRoot() }
+    let id = ContainerID.random()
     let contents = Data([1, 2, 3])
 
-    let directory = try store.prepareDirectory(for: id)
-    try contents.write(to: directory.appending(path: "state", directoryHint: .notDirectory))
+    let created = try store.create(id)
+    try contents.write(to: created.directory.appending(path: "state"))
 
-    let reopened = try PersistentContainerStore(rootDirectory: root).prepareDirectory(for: id)
-    let otherDirectory = try store.prepareDirectory(for: UUID())
-    let otherContents = try FileManager.default.contentsOfDirectory(
-      at: otherDirectory,
-      includingPropertiesForKeys: nil
-    )
+    let reopened = try PersistentContainerStore(rootDirectory: root).load(id)
+    let other = try store.create(.random())
 
-    #expect(directory == root.appending(path: id.uuidString, directoryHint: .isDirectory))
-    #expect(reopened == directory)
-    #expect(try Data(contentsOf: reopened.appending(path: "state", directoryHint: .notDirectory)) == contents)
-    #expect(otherDirectory != directory)
-    #expect(otherContents.isEmpty)
+    #expect(created.directory == root.appending(path: id.rawValue, directoryHint: .isDirectory))
+    #expect(reopened == created)
+    #expect(try Data(contentsOf: reopened.directory.appending(path: "state")) == contents)
+    #expect(other.directory != created.directory)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: other.directory.path).isEmpty)
   }
 
   @Test
-  func preservesAnExistingFileAtTheDirectoryPath() throws {
-    let root = temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = PersistentContainerStore(rootDirectory: root)
-    let id = UUID()
-    let file = root.appending(path: id.uuidString, directoryHint: .notDirectory)
-    let contents = Data([1, 2, 3])
+  func createsDirectoriesOnlyTheOwnerCanAccess() throws {
+    defer { removeRoot() }
+
+    let context = try store.create(.random())
+    let permissions = try FileManager.default.attributesOfItem(atPath: context.directory.path)[.posixPermissions]
+
+    #expect(permissions as? Int == 0o700)
+  }
+
+  @Test
+  func createRejectsAnExistingContainerAndKeepsItsData() throws {
+    defer { removeRoot() }
+    let id = ContainerID.random()
+    let state = try store.create(id).directory.appending(path: "state")
+    try Data([1]).write(to: state)
+
+    #expect(throws: PersistentContainerStore.Error.alreadyExists(id)) {
+      try store.create(id)
+    }
+    #expect(try Data(contentsOf: state) == Data([1]))
+  }
+
+  @Test
+  func loadCreatesNothingForAMissingContainer() throws {
+    let id = ContainerID.random()
+
+    #expect(throws: PersistentContainerStore.Error.notFound(id)) {
+      try store.load(id)
+    }
+    #expect(!FileManager.default.fileExists(atPath: root.path))
+  }
+
+  @Test
+  func prepareCreatesThenReusesTheContainer() throws {
+    defer { removeRoot() }
+    let id = ContainerID.random()
+
+    let first = try store.prepare(id)
+    try Data([1]).write(to: first.directory.appending(path: "state"))
+    let second = try store.prepare(id)
+
+    #expect(second == first)
+    #expect(try Data(contentsOf: second.directory.appending(path: "state")) == Data([1]))
+  }
+
+  @Test
+  func concurrentCallsPrepareTheSameContainer() async throws {
+    defer { removeRoot() }
+    let store = store
+    let id = ContainerID.random()
+
+    let contexts = try await withThrowingTaskGroup(of: ContainerContext.self) { group in
+      for _ in 0..<16 {
+        group.addTask {
+          try store.prepare(id)
+        }
+      }
+      return try await group.reduce(into: Set<ContainerContext>()) { $0.insert($1) }
+    }
+
+    #expect(contexts.count == 1)
+    #expect(try store.list() == [id])
+  }
+
+  @Test
+  func preservesAnExistingFileAtTheContainerPath() throws {
+    defer { removeRoot() }
+    let id = ContainerID.random()
+    let file = root.appending(path: id.rawValue, directoryHint: .notDirectory)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-    try contents.write(to: file)
+    try Data([1, 2, 3]).write(to: file)
 
-    #expect(throws: CocoaError.self) {
-      try store.prepareDirectory(for: id)
-    }
-    #expect(try Data(contentsOf: file) == contents)
+    let notADirectory = PersistentContainerStore.Error.notADirectory(id)
+    #expect(throws: notADirectory) { try store.create(id) }
+    #expect(throws: notADirectory) { try store.load(id) }
+    #expect(throws: notADirectory) { try store.prepare(id) }
+    #expect(throws: notADirectory) { try store.markAsRemoval(id) }
+    #expect(try store.list().isEmpty)
+    #expect(try Data(contentsOf: file) == Data([1, 2, 3]))
   }
 
   @Test
-  func aSymbolicLinkCannotAliasAnotherContainerDirectory() throws {
-    let root = temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = PersistentContainerStore(rootDirectory: root)
-    let directory = try store.prepareDirectory(for: UUID())
-    let id = UUID()
-    let link = root.appending(path: id.uuidString, directoryHint: .notDirectory)
-    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory)
+  func aSymbolicLinkCannotAliasAnotherContainer() async throws {
+    defer { removeRoot() }
+    let target = try store.create(.random())
+    let id = ContainerID.random()
+    let link = root.appending(path: id.rawValue, directoryHint: .notDirectory)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target.directory)
 
-    #expect(throws: CocoaError.self) {
-      try store.prepareDirectory(for: id)
+    #expect(throws: PersistentContainerStore.Error.notADirectory(id)) {
+      try store.prepare(id)
+    }
+    #expect(try store.list() == [target.id])
+  }
+
+  @Test
+  func listReturnsOnlyValidUnmarkedContainers() throws {
+    #expect(try store.list().isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: root.path))
+
+    defer { removeRoot() }
+    let kept = try ContainerID("a-kept")
+    let marked = try ContainerID("b-marked")
+    _ = try store.create(kept)
+    _ = try store.create(marked)
+    try store.markAsRemoval(marked)
+    try FileManager.default.createDirectory(at: root.appending(path: ".hidden"), withIntermediateDirectories: false)
+    try FileManager.default.createDirectory(at: root.appending(path: "not valid"), withIntermediateDirectories: false)
+    try Data().write(to: root.appending(path: "file"))
+
+    #expect(try store.list() == [kept])
+  }
+
+  @Test
+  func aMarkedContainerCannotBeOpenedAndKeepsItsDataUntilRemoval() throws {
+    defer { removeRoot() }
+    let id = ContainerID.random()
+    let state = try store.create(id).directory.appending(path: "state")
+    try Data([1]).write(to: state)
+
+    try store.markAsRemoval(id)
+    try store.markAsRemoval(id)
+
+    let marked = PersistentContainerStore.Error.markedAsRemoval(id)
+    #expect(throws: marked) { try store.create(id) }
+    #expect(throws: marked) { try store.load(id) }
+    #expect(throws: marked) { try store.prepare(id) }
+    #expect(try Data(contentsOf: state) == Data([1]))
+  }
+
+  @Test
+  func markingAMissingContainerFails() {
+    let id = ContainerID.random()
+
+    #expect(throws: PersistentContainerStore.Error.notFound(id)) {
+      try store.markAsRemoval(id)
     }
   }
 
   @Test
-  func concurrentCallsPrepareTheSameDirectory() async throws {
-    let root = temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = PersistentContainerStore(rootDirectory: root)
-    let id = UUID()
-    let expected = root.appending(path: id.uuidString, directoryHint: .isDirectory)
+  func removesOnlyMarkedContainers() async throws {
+    defer { removeRoot() }
+    let kept = try store.create(.random())
+    let removed = try store.create(.random())
+    try Data([1]).write(to: kept.directory.appending(path: "state"))
+    try FileManager.default.createDirectory(
+      at: removed.directory.appending(path: "nested/deeper"),
+      withIntermediateDirectories: true
+    )
+    try Data([2]).write(to: removed.directory.appending(path: "nested/deeper/state"))
+    let foreign = root.appending(path: "not valid", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: foreign, withIntermediateDirectories: false)
+    try Data().write(to: foreign.appending(path: ".removal-marker"))
 
-    async let first = store.prepareDirectory(for: id)
-    async let second = store.prepareDirectory(for: id)
+    try store.markAsRemoval(removed.id)
+    let failures = await store.removeMarkedContainers()
 
-    let directories = try await [first, second]
-    #expect(directories == [expected, expected])
+    #expect(failures.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: removed.directory.path))
+    #expect(try Data(contentsOf: kept.directory.appending(path: "state")) == Data([1]))
+    #expect(FileManager.default.fileExists(atPath: foreign.path))
+    #expect(try store.list() == [kept.id])
+    #expect(try store.create(removed.id).id == removed.id)
   }
 
-  private func temporaryDirectory() -> URL {
-    FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+  @Test
+  func aFailedRemovalStaysMarkedAndIsRetried() async throws {
+    defer { removeRoot() }
+    let context = try store.create(.random())
+    let locked = context.directory.appending(path: "locked", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: false)
+    try Data([1]).write(to: locked.appending(path: "state"))
+    try store.markAsRemoval(context.id)
+
+    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.path)
+    let failures = await store.removeMarkedContainers()
+
+    #expect(Array(failures.keys) == [context.id])
+    #expect(throws: PersistentContainerStore.Error.markedAsRemoval(context.id)) {
+      try store.load(context.id)
+    }
+
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+    let retryFailures = await store.removeMarkedContainers()
+
+    #expect(retryFailures.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: context.directory.path))
+  }
+
+  @Test
+  func removalWithoutARootDoesNothing() async {
+    let failures = await store.removeMarkedContainers()
+
+    #expect(failures.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: root.path))
+  }
+
+  private func removeRoot() {
+    try? FileManager.default.removeItem(at: root)
   }
 
 }
