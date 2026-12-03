@@ -1,0 +1,62 @@
+# swift-containerization
+
+Run several copies of an app's body side by side, each with its own configuration and storage, and end any of them cleanly. Logging out replaces the whole container, so the next login starts from nothing the previous one left behind.
+
+- **Containerization**: one private directory per `ContainerID`, with removal marked durably and finished at launch.
+- **ContainerRuntime**: builds an app-defined instance per container, shares it across scenes, owns its work, and erases its directory, preferences domain, and Keychain items on retirement.
+
+## Usage
+
+```swift
+import ContainerRuntime
+
+/// The root of one session's context tree. The container comes first; services are built from its scope.
+@MainActor
+@Observable
+final class SessionUIContext: ContainerInstance {
+
+  struct Configuration: Codable, Sendable {
+    let environment: Environment
+  }
+
+  let scope: ContainerScope<Configuration>
+  private let services: SessionServices
+
+  init(scope: ContainerScope<Configuration>) async throws {
+    self.scope = scope
+    self.services = SessionServices(directory: scope.directory, defaults: scope.defaults)
+  }
+
+  func signIn() {
+    scope.task { [weak self, services] in
+      let account = try? await services.signIn()
+      await self?.scope.ifActive {
+        // Commit only if the session is still alive.
+      }
+    }
+  }
+
+}
+
+let runtime = ContainerRuntime<SessionUIContext>(
+  store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions")),
+  namespace: "com.example.app",
+  resources: [UserDefaultsResource(), KeychainResource()]
+)
+
+try await runtime.bootstrap()                                 // at launch
+let session = try await runtime.create(.init(environment: .production))
+let same = try await runtime.instance(for: session.scope.id)  // from another scene
+let next = try await runtime.replace(session.scope.id)        // logout
+try await runtime.retire(next.scope.id)                       // remove for good
+```
+
+Nested lifetimes, such as a credential slot inside a session, use `scope.children("slots")`.
+
+## Demo
+
+`Development/` holds an iPhone, iPad, and Mac app with several sessions, sign-in and logout, and one session per window.
+
+```bash
+cd Development && mise x -- tuist generate
+```

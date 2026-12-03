@@ -305,8 +305,69 @@ struct PersistentContainerStoreTests {
     }
   }
 
+  @Test
+  func aFailingHookKeepsTheContainerMarked() async throws {
+    defer { removeRoot() }
+    let context = try store.create()
+    try store.markAsRemoval(context.id)
+    struct HookFailure: Swift.Error {}
+
+    let failures = try await store.removeMarkedContainers(beforeRemoving: { _ in throw HookFailure() })
+
+    #expect(failures[context.id] is HookFailure)
+    #expect(FileManager.default.fileExists(atPath: context.directory.path))
+
+    let retryFailures = try await store.removeMarkedContainers()
+
+    #expect(retryFailures.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: context.directory.path))
+  }
+
+  @Test
+  func removesOneMarkedContainerAfterItsHook() async throws {
+    defer { removeRoot() }
+    let target = try store.create()
+    let other = try store.create()
+    try store.markAsRemoval(target.id)
+    try store.markAsRemoval(other.id)
+    let hooked = HookRecorder()
+
+    try await store.removeMarkedContainer(target.id, beforeRemoving: { id in hooked.append(id) })
+    try await store.removeMarkedContainer(target.id)
+
+    #expect(hooked.ids == [target.id])
+    #expect(!FileManager.default.fileExists(atPath: target.directory.path))
+    #expect(FileManager.default.fileExists(atPath: other.directory.path))
+  }
+
+  @Test
+  func refusesToRemoveAContainerInUse() async throws {
+    defer { removeRoot() }
+    let context = try store.create()
+
+    await #expect(throws: PersistentContainerStore.Error.notMarkedAsRemoval(context.id)) {
+      try await store.removeMarkedContainer(context.id)
+    }
+    #expect(try store.load(context.id) == context)
+  }
+
   private func removeRoot() {
     try? FileManager.default.removeItem(at: root)
+  }
+
+}
+
+private final class HookRecorder: @unchecked Sendable {
+
+  private let lock = NSLock()
+  private var recorded: [ContainerID] = []
+
+  var ids: [ContainerID] {
+    lock.withLock { recorded }
+  }
+
+  func append(_ id: ContainerID) {
+    lock.withLock { recorded.append(id) }
   }
 
 }

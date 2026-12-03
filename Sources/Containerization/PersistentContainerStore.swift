@@ -11,6 +11,7 @@ public struct PersistentContainerStore: Sendable {
     /// A file or symbolic link occupies the container's path.
     case notADirectory(ContainerID)
     case markedAsRemoval(ContainerID)
+    case notMarkedAsRemoval(ContainerID)
   }
 
   private enum Entry {
@@ -128,10 +129,15 @@ public struct PersistentContainerStore: Sendable {
 
   /// Deletes every container marked for removal. Call it at launch; it runs off the caller's actor.
   ///
+  /// `beforeRemoving` runs first for each container, so data kept outside its directory
+  /// (preferences, Keychain items) can be erased. When it throws, the container stays marked.
+  ///
   /// Returns the containers that could not be inspected or deleted; the next call retries them.
   /// Throws when the root cannot be read, in which case nothing was deleted.
   @discardableResult
-  public func removeMarkedContainers() async throws -> [ContainerID: any Swift.Error] {
+  public func removeMarkedContainers(
+    beforeRemoving: @Sendable (ContainerID) async throws -> Void = { _ in }
+  ) async throws -> [ContainerID: any Swift.Error] {
     var failures: [ContainerID: any Swift.Error] = [:]
 
     for id in try candidateIDs() {
@@ -139,7 +145,8 @@ public struct PersistentContainerStore: Sendable {
         guard try entry(for: id) == .markedContainer else {
           continue
         }
-        try removeMarkedContainer(id)
+        try await beforeRemoving(id)
+        try deleteMarkedContainer(id)
       } catch {
         failures[id] = error
       }
@@ -148,8 +155,28 @@ public struct PersistentContainerStore: Sendable {
     return failures
   }
 
+  /// Deletes one container that was marked for removal. A container that is already gone counts as removed.
+  ///
+  /// Fails with `Error.notMarkedAsRemoval` for a container that is still in use.
+  public func removeMarkedContainer(
+    _ id: ContainerID,
+    beforeRemoving: @Sendable (ContainerID) async throws -> Void = { _ in }
+  ) async throws {
+    switch try entry(for: id) {
+    case .markedContainer:
+      try await beforeRemoving(id)
+      try deleteMarkedContainer(id)
+    case .missing:
+      break
+    case .container:
+      throw Error.notMarkedAsRemoval(id)
+    case .foreign:
+      throw Error.notADirectory(id)
+    }
+  }
+
   /// Deletes the marker last, so an interrupted removal stays marked and resumes on the next call.
-  private func removeMarkedContainer(_ id: ContainerID) throws {
+  private func deleteMarkedContainer(_ id: ContainerID) throws {
     let directory = directory(for: id)
 
     for name in try FileManager.default.contentsOfDirectory(atPath: directory.path)
@@ -201,6 +228,10 @@ public struct PersistentContainerStore: Sendable {
     } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
       return false
     }
+  }
+
+  package func containerDirectory(for id: ContainerID) -> URL {
+    directory(for: id)
   }
 
   private func directory(for id: ContainerID) -> URL {
