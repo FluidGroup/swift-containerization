@@ -1,7 +1,27 @@
 import Foundation
 
-/// Prepares one persistent directory per container ID beneath an application-supplied root.
+/// Manages one persistent directory per container ID beneath an application-supplied root.
+///
+/// The store validates the entry at `<root>/<ID>`. The application owns the root itself.
 public struct PersistentContainerStore: Sendable {
+
+  public enum Error: Swift.Error, Equatable {
+    case alreadyExists(ContainerID)
+    case notFound(ContainerID)
+    /// A file or symbolic link occupies the container's path.
+    case notADirectory(ContainerID)
+    case markedAsRemoval(ContainerID)
+  }
+
+  private enum Entry {
+    case missing
+    case container
+    case markedContainer
+    case foreign
+  }
+
+  /// Reserved name of the empty file that marks a container for removal.
+  private static let removalMarkerName = ".removal-marker"
 
   private let rootDirectory: URL
 
@@ -9,24 +29,186 @@ public struct PersistentContainerStore: Sendable {
     self.rootDirectory = rootDirectory
   }
 
-  /// Creates the directory for a container ID or reuses its existing directory and contents.
+  /// Issues a new UUID-backed ID and creates its container.
   ///
-  /// New directories are created with POSIX permissions `0700`. A file or symbolic
-  /// link at the container's path causes preparation to fail.
-  public func prepareDirectory(for id: UUID) throws -> URL {
-    let directory = rootDirectory.appending(path: id.uuidString, directoryHint: .isDirectory)
-    try FileManager.default.createDirectory(
-      at: directory,
-      withIntermediateDirectories: true,
-      attributes: [.posixPermissions: 0o700]
-    )
+  /// An ID whose path is already taken is discarded and another one is issued.
+  public func create() throws -> ContainerContext {
+    try create(issuingID: { .init(UUID()) })
+  }
 
-    let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-    guard values.isDirectory == true, values.isSymbolicLink == false else {
-      throw CocoaError(.fileWriteFileExists, userInfo: [NSURLErrorKey: directory])
+  func create(issuingID: () -> ContainerID) throws -> ContainerContext {
+    while true {
+      do {
+        return try create(issuingID())
+      } catch is Error {
+        continue
+      }
+    }
+  }
+
+  /// Creates the directory for a new container with POSIX permissions `0700`.
+  ///
+  /// Fails with `Error.alreadyExists` when the container exists, leaving it untouched.
+  public func create(_ id: ContainerID) throws -> ContainerContext {
+    let directory = directory(for: id)
+
+    try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+
+    do {
+      try FileManager.default.createDirectory(
+        at: directory,
+        withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700]
+      )
+    } catch let error as CocoaError where error.code == .fileWriteFileExists {
+      switch try entry(for: id) {
+      case .container, .missing:
+        throw Error.alreadyExists(id)
+      case .markedContainer:
+        throw Error.markedAsRemoval(id)
+      case .foreign:
+        throw Error.notADirectory(id)
+      }
     }
 
-    return directory
+    return .init(id: id, directory: directory)
+  }
+
+  /// Opens an existing container without creating or changing anything.
+  public func load(_ id: ContainerID) throws -> ContainerContext {
+    switch try entry(for: id) {
+    case .container:
+      return .init(id: id, directory: directory(for: id))
+    case .missing:
+      throw Error.notFound(id)
+    case .markedContainer:
+      throw Error.markedAsRemoval(id)
+    case .foreign:
+      throw Error.notADirectory(id)
+    }
+  }
+
+  /// Loads the container, or creates it when it does not exist yet.
+  ///
+  /// Concurrent calls for one ID converge on the same container.
+  public func prepare(_ id: ContainerID) throws -> ContainerContext {
+    do {
+      return try load(id)
+    } catch Error.notFound {
+      do {
+        return try create(id)
+      } catch Error.alreadyExists {
+        return try load(id)
+      }
+    }
+  }
+
+  /// Lists the containers under the root, excluding those marked for removal.
+  ///
+  /// A missing root is an empty inventory. An unreadable root throws.
+  public func list() throws -> [ContainerID] {
+    try candidateIDs().filter { try entry(for: $0) == .container }
+  }
+
+  /// Marks a container for removal. Its data stays in place until `removeMarkedContainers()` runs.
+  ///
+  /// The mark cannot be withdrawn. Marking an already marked container does nothing.
+  public func markAsRemoval(_ id: ContainerID) throws {
+    switch try entry(for: id) {
+    case .container:
+      try Data().write(to: removalMarker(for: id))
+    case .markedContainer:
+      break
+    case .missing:
+      throw Error.notFound(id)
+    case .foreign:
+      throw Error.notADirectory(id)
+    }
+  }
+
+  /// Deletes every container marked for removal. Call it at launch; it runs off the caller's actor.
+  ///
+  /// Returns the containers that could not be inspected or deleted; the next call retries them.
+  /// Throws when the root cannot be read, in which case nothing was deleted.
+  @discardableResult
+  public func removeMarkedContainers() async throws -> [ContainerID: any Swift.Error] {
+    var failures: [ContainerID: any Swift.Error] = [:]
+
+    for id in try candidateIDs() {
+      do {
+        guard try entry(for: id) == .markedContainer else {
+          continue
+        }
+        try removeMarkedContainer(id)
+      } catch {
+        failures[id] = error
+      }
+    }
+
+    return failures
+  }
+
+  /// Deletes the marker last, so an interrupted removal stays marked and resumes on the next call.
+  private func removeMarkedContainer(_ id: ContainerID) throws {
+    let directory = directory(for: id)
+
+    for name in try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    where name != Self.removalMarkerName {
+      try FileManager.default.removeItem(at: directory.appending(path: name))
+    }
+
+    try FileManager.default.removeItem(at: directory)
+  }
+
+  /// The valid ID names directly under the root. A missing root is an empty inventory.
+  private func candidateIDs() throws -> [ContainerID] {
+    let names: [String]
+    do {
+      names = try FileManager.default.contentsOfDirectory(atPath: rootDirectory.path)
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      return []
+    }
+
+    return names.sorted().compactMap { try? ContainerID($0) }
+  }
+
+  private func entry(for id: ContainerID) throws -> Entry {
+    let directory = directory(for: id)
+
+    let type: FileAttributeType?
+    do {
+      type = try FileManager.default.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      return .missing
+    }
+
+    guard type == .typeDirectory else {
+      return .foreign
+    }
+
+    if try isRemovalMarkerPresent(for: id) {
+      return .markedContainer
+    } else {
+      return .container
+    }
+  }
+
+  /// Only an empty regular file counts, so application data that happens to use the reserved name authorizes nothing.
+  private func isRemovalMarkerPresent(for id: ContainerID) throws -> Bool {
+    do {
+      let attributes = try FileManager.default.attributesOfItem(atPath: removalMarker(for: id).path)
+      return attributes[.type] as? FileAttributeType == .typeRegular && attributes[.size] as? Int == 0
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      return false
+    }
+  }
+
+  private func directory(for id: ContainerID) -> URL {
+    rootDirectory.appending(path: id.rawValue, directoryHint: .isDirectory)
+  }
+
+  private func removalMarker(for id: ContainerID) -> URL {
+    directory(for: id).appending(path: Self.removalMarkerName, directoryHint: .notDirectory)
   }
 
 }
