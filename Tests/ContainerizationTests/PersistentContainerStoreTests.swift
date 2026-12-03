@@ -1,4 +1,4 @@
-import Containerization
+@testable import Containerization
 import Foundation
 import Testing
 
@@ -15,14 +15,14 @@ struct PersistentContainerStoreTests {
   @Test
   func reopensStoredDataAndSeparatesContainerIDs() throws {
     defer { removeRoot() }
-    let id = ContainerID.random()
+    let id = ContainerID(UUID())
     let contents = Data([1, 2, 3])
 
     let created = try store.create(id)
     try contents.write(to: created.directory.appending(path: "state"))
 
     let reopened = try PersistentContainerStore(rootDirectory: root).load(id)
-    let other = try store.create(.random())
+    let other = try store.create()
 
     #expect(created.directory == root.appending(path: id.rawValue, directoryHint: .isDirectory))
     #expect(reopened == created)
@@ -32,10 +32,39 @@ struct PersistentContainerStoreTests {
   }
 
   @Test
+  func createWithoutAnIDIssuesADistinctContainerEachTime() throws {
+    defer { removeRoot() }
+
+    let first = try store.create()
+    let second = try store.create()
+
+    #expect(first.id != second.id)
+    #expect(UUID(uuidString: first.id.rawValue) != nil)
+    #expect(try Set(store.list()) == [first.id, second.id])
+  }
+
+  @Test
+  func createWithoutAnIDSkipsIssuedIDsThatAreAlreadyTaken() throws {
+    defer { removeRoot() }
+
+    let existing = try store.create()
+    let marked = try store.create()
+    try store.markAsRemoval(marked.id)
+    let free = ContainerID(UUID())
+    var issued = [existing.id, marked.id, free]
+
+    let context = try store.create(issuingID: { issued.removeFirst() })
+
+    #expect(context.id == free)
+    #expect(issued.isEmpty)
+    #expect(try store.load(existing.id) == existing)
+  }
+
+  @Test
   func createsDirectoriesOnlyTheOwnerCanAccess() throws {
     defer { removeRoot() }
 
-    let context = try store.create(.random())
+    let context = try store.create()
     let permissions = try FileManager.default.attributesOfItem(atPath: context.directory.path)[.posixPermissions]
 
     #expect(permissions as? Int == 0o700)
@@ -44,7 +73,7 @@ struct PersistentContainerStoreTests {
   @Test
   func createRejectsAnExistingContainerAndKeepsItsData() throws {
     defer { removeRoot() }
-    let id = ContainerID.random()
+    let id = ContainerID(UUID())
     let state = try store.create(id).directory.appending(path: "state")
     try Data([1]).write(to: state)
 
@@ -56,7 +85,7 @@ struct PersistentContainerStoreTests {
 
   @Test
   func loadCreatesNothingForAMissingContainer() throws {
-    let id = ContainerID.random()
+    let id = ContainerID(UUID())
 
     #expect(throws: PersistentContainerStore.Error.notFound(id)) {
       try store.load(id)
@@ -67,7 +96,7 @@ struct PersistentContainerStoreTests {
   @Test
   func prepareCreatesThenReusesTheContainer() throws {
     defer { removeRoot() }
-    let id = ContainerID.random()
+    let id = ContainerID(UUID())
 
     let first = try store.prepare(id)
     try Data([1]).write(to: first.directory.appending(path: "state"))
@@ -81,7 +110,7 @@ struct PersistentContainerStoreTests {
   func concurrentCallsPrepareTheSameContainer() async throws {
     defer { removeRoot() }
     let store = store
-    let id = ContainerID.random()
+    let id = ContainerID(UUID())
 
     let contexts = try await withThrowingTaskGroup(of: ContainerContext.self) { group in
       for _ in 0..<16 {
@@ -99,7 +128,7 @@ struct PersistentContainerStoreTests {
   @Test
   func preservesAnExistingFileAtTheContainerPath() throws {
     defer { removeRoot() }
-    let id = ContainerID.random()
+    let id = ContainerID(UUID())
     let file = root.appending(path: id.rawValue, directoryHint: .notDirectory)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     try Data([1, 2, 3]).write(to: file)
@@ -116,8 +145,8 @@ struct PersistentContainerStoreTests {
   @Test
   func aSymbolicLinkCannotAliasAnotherContainer() async throws {
     defer { removeRoot() }
-    let target = try store.create(.random())
-    let id = ContainerID.random()
+    let target = try store.create()
+    let id = ContainerID(UUID())
     let link = root.appending(path: id.rawValue, directoryHint: .notDirectory)
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target.directory)
 
@@ -148,7 +177,7 @@ struct PersistentContainerStoreTests {
   @Test
   func aMarkedContainerCannotBeOpenedAndKeepsItsDataUntilRemoval() throws {
     defer { removeRoot() }
-    let id = ContainerID.random()
+    let id = ContainerID(UUID())
     let state = try store.create(id).directory.appending(path: "state")
     try Data([1]).write(to: state)
 
@@ -165,8 +194,8 @@ struct PersistentContainerStoreTests {
   @Test
   func applicationDataAtTheMarkerNameDoesNotAuthorizeRemoval() async throws {
     defer { removeRoot() }
-    let file = try store.create(.random())
-    let directory = try store.create(.random())
+    let file = try store.create()
+    let directory = try store.create()
     try Data([1]).write(to: file.directory.appending(path: ".removal-marker"))
     try FileManager.default.createDirectory(
       at: directory.directory.appending(path: ".removal-marker"),
@@ -182,7 +211,7 @@ struct PersistentContainerStoreTests {
 
   @Test
   func markingAMissingContainerFails() {
-    let id = ContainerID.random()
+    let id = ContainerID(UUID())
 
     #expect(throws: PersistentContainerStore.Error.notFound(id)) {
       try store.markAsRemoval(id)
@@ -192,8 +221,8 @@ struct PersistentContainerStoreTests {
   @Test
   func removesOnlyMarkedContainers() async throws {
     defer { removeRoot() }
-    let kept = try store.create(.random())
-    let removed = try store.create(.random())
+    let kept = try store.create()
+    let removed = try store.create()
     try Data([1]).write(to: kept.directory.appending(path: "state"))
     try FileManager.default.createDirectory(
       at: removed.directory.appending(path: "nested/deeper"),
@@ -218,7 +247,7 @@ struct PersistentContainerStoreTests {
   @Test
   func aFailedRemovalStaysMarkedAndIsRetried() async throws {
     defer { removeRoot() }
-    let context = try store.create(.random())
+    let context = try store.create()
     let locked = context.directory.appending(path: "locked", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: false)
     try Data([1]).write(to: locked.appending(path: "state"))

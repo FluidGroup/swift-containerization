@@ -32,7 +32,6 @@ struct ContainerIDTests {
 
     #expect(ContainerID(uuid).rawValue == uuid.uuidString)
     #expect(try ContainerID(uuid.uuidString) == ContainerID(uuid))
-    #expect(ContainerID.random() != ContainerID.random())
   }
 
   @Test

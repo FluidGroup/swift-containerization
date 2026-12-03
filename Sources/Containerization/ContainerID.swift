@@ -47,11 +47,6 @@ public struct ContainerID: Hashable, Sendable, Codable, CustomStringConvertible 
     try self.init(decoder.singleValueContainer().decode(String.self))
   }
 
-  /// Issues a new ID backed by a random UUID.
-  public static func random() -> ContainerID {
-    .init(UUID())
-  }
-
   public func encode(to encoder: any Encoder) throws {
     var container = encoder.singleValueContainer()
     try container.encode(rawValue)

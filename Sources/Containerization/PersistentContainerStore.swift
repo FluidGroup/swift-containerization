@@ -29,6 +29,23 @@ public struct PersistentContainerStore: Sendable {
     self.rootDirectory = rootDirectory
   }
 
+  /// Issues a new UUID-backed ID and creates its container.
+  ///
+  /// An ID whose path is already taken is discarded and another one is issued.
+  public func create() throws -> ContainerContext {
+    try create(issuingID: { .init(UUID()) })
+  }
+
+  func create(issuingID: () -> ContainerID) throws -> ContainerContext {
+    while true {
+      do {
+        return try create(issuingID())
+      } catch is Error {
+        continue
+      }
+    }
+  }
+
   /// Creates the directory for a new container with POSIX permissions `0700`.
   ///
   /// Fails with `Error.alreadyExists` when the container exists, leaving it untouched.
