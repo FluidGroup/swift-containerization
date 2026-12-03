@@ -7,14 +7,15 @@ let project = Project(
   ],
   settings: .settings(base: [
     "SWIFT_VERSION": "6.0",
+    "ENABLE_APP_SANDBOX": "YES",
   ]),
   targets: [
     .target(
       name: "ContainerRuntimeDemo",
-      destinations: [.iPhone, .iPad],
+      destinations: [.iPhone, .iPad, .mac],
       product: .app,
       bundleId: "app.fluidgroup.ContainerRuntimeDemo",
-      deploymentTargets: .iOS("17.0"),
+      deploymentTargets: .multiplatform(iOS: "17.0", macOS: "14.0"),
       infoPlist: .extendingDefault(with: [
         "UILaunchScreen": [:],
         "UIApplicationSceneManifest": [

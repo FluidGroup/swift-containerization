@@ -55,7 +55,7 @@ Nested lifetimes, such as a credential slot inside a session, use `scope.childre
 
 ## Demo
 
-`Development/` holds an iPhone and iPad app with several sessions, sign-in and logout, and one session per window.
+`Development/` holds an iPhone, iPad, and Mac app with several sessions, sign-in and logout, and one session per window.
 
 ```bash
 cd Development && mise x -- tuist generate
