@@ -1,2 +1,5 @@
 /.build/
 /.swiftpm/
+Development/*.xcodeproj
+Development/*.xcworkspace
+Development/Derived/

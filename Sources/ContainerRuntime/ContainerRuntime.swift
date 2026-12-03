@@ -1,4 +1,4 @@
-import Containerization
+@_exported import Containerization
 import Foundation
 import Observation
 
