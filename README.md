@@ -10,24 +10,26 @@ Run several copies of an app's body side by side, each with its own configuratio
 ```swift
 import ContainerRuntime
 
+/// The root of one session's context tree. The container comes first; services are built from its scope.
 @MainActor
 @Observable
-final class Session: ContainerInstance {
+final class SessionUIContext: ContainerInstance {
 
   struct Configuration: Codable, Sendable {
     let environment: Environment
   }
 
   let scope: ContainerScope<Configuration>
+  private let services: SessionServices
 
   init(scope: ContainerScope<Configuration>) async throws {
     self.scope = scope
-    // Build API clients and stores from scope.configuration, scope.directory, scope.defaults.
+    self.services = SessionServices(directory: scope.directory, defaults: scope.defaults)
   }
 
   func signIn() {
-    scope.task { [weak self] in
-      let token = try? await api.signIn()
+    scope.task { [weak self, services] in
+      let account = try? await services.signIn()
       await self?.scope.ifActive {
         // Commit only if the session is still alive.
       }
@@ -36,7 +38,7 @@ final class Session: ContainerInstance {
 
 }
 
-let runtime = ContainerRuntime<Session>(
+let runtime = ContainerRuntime<SessionUIContext>(
   store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions")),
   namespace: "com.example.app",
   resources: [UserDefaultsResource(), KeychainResource()]

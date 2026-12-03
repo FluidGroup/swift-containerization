@@ -9,7 +9,7 @@ struct SceneRootView: View {
 
   @State private var isShowingSessions = false
 
-  private var selectedEntry: ContainerRuntime<Session>.Entry? {
+  private var selectedEntry: ContainerRuntime<SessionUIContext>.Entry? {
     guard let selectedID, let id = try? ContainerID(selectedID) else {
       return nil
     }
@@ -55,8 +55,8 @@ struct SceneRootView: View {
 
 private struct SessionView: View {
 
-  let runtime: ContainerRuntime<Session>
-  let entry: ContainerRuntime<Session>.Entry
+  let runtime: ContainerRuntime<SessionUIContext>
+  let entry: ContainerRuntime<SessionUIContext>.Entry
   @Binding var selectedID: String?
 
   var body: some View {
@@ -64,8 +64,8 @@ private struct SessionView: View {
       switch entry.phase {
       case .idle, .starting:
         ProgressView()
-      case .running(let session):
-        SessionDetailView(runtime: runtime, session: session, selectedID: $selectedID)
+      case .running(let context):
+        SessionDetailView(runtime: runtime, context: context, selectedID: $selectedID)
       case .failed(let error):
         ContentUnavailableView("Failed to Start", systemImage: "exclamationmark.triangle", description: Text(String(describing: error)))
       case .retiring:
@@ -81,25 +81,25 @@ private struct SessionView: View {
 
 private struct SessionDetailView: View {
 
-  let runtime: ContainerRuntime<Session>
-  @Bindable var session: Session
+  let runtime: ContainerRuntime<SessionUIContext>
+  @Bindable var context: SessionUIContext
   @Binding var selectedID: String?
 
   var body: some View {
     Form {
       Section("Container") {
-        LabeledContent("Environment", value: session.scope.configuration.environment.rawValue)
-        LabeledContent("ID", value: String(session.scope.id.rawValue.prefix(8)))
+        LabeledContent("Environment", value: context.scope.configuration.environment.rawValue)
+        LabeledContent("ID", value: String(context.scope.id.rawValue.prefix(8)))
       }
 
       Section("Authentication") {
-        switch session.authentication {
+        switch context.authentication {
         case .signedOut:
           Button("Sign In as Taylor") {
-            session.signIn(as: "Taylor")
+            context.signIn(as: "Taylor")
           }
           Button("Sign In as Jordan") {
-            session.signIn(as: "Jordan")
+            context.signIn(as: "Jordan")
           }
         case .signingIn(let account):
           LabeledContent("Signing in as \(account)") {
@@ -114,19 +114,19 @@ private struct SessionDetailView: View {
       }
 
       Section("Stored in this container") {
-        LabeledContent("Count (UserDefaults)", value: "\(session.count)")
+        LabeledContent("Count (UserDefaults)", value: "\(context.count)")
         Button("Increment") {
-          session.increment()
+          context.increment()
         }
-        TextField("Memo (file)", text: $session.memo, axis: .vertical)
+        TextField("Memo (file)", text: $context.memo, axis: .vertical)
       }
     }
-    .navigationTitle(session.scope.configuration.environment.rawValue.capitalized)
+    .navigationTitle(context.scope.configuration.environment.rawValue.capitalized)
   }
 
   /// Logout ends the whole container and starts a fresh one in the same environment.
   private func logOut() {
-    let id = session.scope.id
+    let id = context.scope.id
     Task {
       let replacement = try await runtime.replace(id)
       if selectedID == id.rawValue {
@@ -139,7 +139,7 @@ private struct SessionDetailView: View {
 
 private struct SessionListView: View {
 
-  let runtime: ContainerRuntime<Session>
+  let runtime: ContainerRuntime<SessionUIContext>
   @Binding var selectedID: String?
 
   @Environment(\.dismiss) private var dismiss
@@ -176,8 +176,8 @@ private struct SessionListView: View {
           ForEach(DemoEnvironment.allCases, id: \.self) { environment in
             Button("Create \(environment.rawValue.capitalized) Session") {
               Task {
-                let session = try await runtime.create(.init(environment: environment))
-                selectedID = session.scope.id.rawValue
+                let context = try await runtime.create(.init(environment: environment))
+                selectedID = context.scope.id.rawValue
                 dismiss()
               }
             }
@@ -197,7 +197,7 @@ private struct SessionListView: View {
 
 private struct SessionRow: View {
 
-  let entry: ContainerRuntime<Session>.Entry
+  let entry: ContainerRuntime<SessionUIContext>.Entry
   let isSelected: Bool
 
   var body: some View {
@@ -224,8 +224,8 @@ private struct SessionRow: View {
       "Not started"
     case .starting:
       "Starting"
-    case .running(let session):
-      switch session.authentication {
+    case .running(let context):
+      switch context.authentication {
       case .signedOut:
         "Signed out"
       case .signingIn:

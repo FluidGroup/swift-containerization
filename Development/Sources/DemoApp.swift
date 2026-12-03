@@ -19,7 +19,7 @@ struct DemoApp: App {
 @Observable
 final class AppUIContext {
 
-  let runtime: ContainerRuntime<Session>
+  let runtime: ContainerRuntime<SessionUIContext>
   private(set) var isReady = false
 
   @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
