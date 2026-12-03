@@ -4,7 +4,7 @@ import SwiftUI
 /// One window. Its selection is the window's own value, so each iPad window can show a different session.
 struct SceneRootView: View {
 
-  let model: AppModel
+  let appContext: AppUIContext
   @Binding var selectedID: String?
 
   @State private var isShowingSessions = false
@@ -13,16 +13,16 @@ struct SceneRootView: View {
     guard let selectedID, let id = try? ContainerID(selectedID) else {
       return nil
     }
-    return model.runtime.entry(for: id)
+    return appContext.runtime.entry(for: id)
   }
 
   var body: some View {
     NavigationStack {
       Group {
-        if !model.isReady {
+        if !appContext.isReady {
           ProgressView()
         } else if let selectedEntry {
-          SessionView(runtime: model.runtime, entry: selectedEntry, selectedID: $selectedID)
+          SessionView(runtime: appContext.runtime, entry: selectedEntry, selectedID: $selectedID)
             .id(selectedEntry.id)
         } else {
           ContentUnavailableView {
@@ -41,12 +41,12 @@ struct SceneRootView: View {
       }
     }
     .sheet(isPresented: $isShowingSessions) {
-      SessionListView(runtime: model.runtime, selectedID: $selectedID)
+      SessionListView(runtime: appContext.runtime, selectedID: $selectedID)
     }
     .task {
-      await model.bootstrap()
+      await appContext.bootstrap()
       if selectedID == nil {
-        selectedID = model.runtime.entries.first?.id.rawValue
+        selectedID = appContext.runtime.entries.first?.id.rawValue
       }
     }
   }

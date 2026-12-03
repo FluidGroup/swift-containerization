@@ -4,11 +4,11 @@ import SwiftUI
 @main
 struct DemoApp: App {
 
-  @State private var model = AppModel()
+  @State private var appContext = AppUIContext()
 
   var body: some Scene {
     WindowGroup(for: String.self) { $selectedID in
-      SceneRootView(model: model, selectedID: $selectedID)
+      SceneRootView(appContext: appContext, selectedID: $selectedID)
     }
   }
 
@@ -17,7 +17,7 @@ struct DemoApp: App {
 /// The process-wide owner. Scenes share its runtime; each scene keeps its own selection.
 @MainActor
 @Observable
-final class AppModel {
+final class AppUIContext {
 
   let runtime: ContainerRuntime<Session>
   private(set) var isReady = false
