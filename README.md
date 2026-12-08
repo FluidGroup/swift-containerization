@@ -52,7 +52,7 @@ let next = try await runtime.replace(SessionUIContext.self, for: session.scope.i
 try await runtime.retire(next.scope.id)                                              // remove for good
 ```
 
-The runtime is not generic: each container records the `ContainerInstance` type it was created for, so one runtime can hold several kinds, such as signed-in sessions and a guest. Asking for a container as another type throws `ContainerRuntimeError.kindMismatch`. `Entry.isKind(of:)` and `Entry.configuration(as:)` read a container's kind and configuration before its instance is built.
+The runtime is not generic: `create`, `instance` and `replace` take the instance type, and a container opens as that type when its stored configuration decodes as the type's `Configuration`. `Entry.configuration(as:)` reads the configuration before the instance is built. Keep one instance type per runtime; use another runtime, with its own namespace and directory, for another kind.
 
 Nested lifetimes, such as a credential slot inside a session, use `scope.children("slots")`.
 

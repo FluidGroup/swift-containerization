@@ -37,20 +37,20 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func refusesAnInstanceOfAnotherKind() async throws {
-    let runtime = makeRuntime()
-    let session = try await runtime.create(Session.self, configuration: .init(environment: "production"))
-    let guest = try await runtime.create(Guest.self, configuration: .init())
-
-    await #expect(throws: ContainerRuntimeError.self) {
-      try await runtime.instance(Guest.self, for: session.scope.id)
-    }
-
+  func opensAContainerOnlyAsATypeWhoseConfigurationDecodes() async throws {
+    let id = try await makeRuntime().create(Session.self, configuration: .init(environment: "production")).scope.id
     let relaunched = makeRuntime()
     try await relaunched.bootstrap()
-    #expect(relaunched.entries.map { $0.isKind(of: Guest.self) } == [false, true])
-    #expect(try await relaunched.instance(Guest.self, for: guest.scope.id) !== guest)
+
+    await #expect(throws: DecodingError.self) {
+      try await relaunched.instance(Guest.self, for: id)
+    }
     #expect(try relaunched.entries[0].configuration(as: Session.Configuration.self).environment == "production")
+
+    _ = try await relaunched.instance(Session.self, for: id)
+    await #expect(throws: ContainerRuntimeError.self) {
+      try await relaunched.instance(Other.self, for: id)
+    }
   }
 
   @Test
@@ -247,12 +247,23 @@ private final class Session: ContainerInstance {
 @MainActor
 private final class Guest: ContainerInstance {
 
-  struct Configuration: Codable, Sendable {}
+  struct Configuration: Codable, Sendable {
+    var nickname: String
+  }
 
   let scope: ContainerScope<Configuration>
 
   init(scope: ContainerScope<Configuration>) async throws {
     self.scope = scope
+  }
+
+}
+
+/// Shares `Session`'s configuration, so only the running instance's type tells them apart.
+@MainActor
+private final class Other: ContainerInstance {
+
+  init(scope: ContainerScope<Session.Configuration>) async throws {
   }
 
 }

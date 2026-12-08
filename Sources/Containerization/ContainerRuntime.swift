@@ -30,8 +30,8 @@ extension ContainerInstance {
 public enum ContainerRuntimeError: Swift.Error {
   case notFound(ContainerID)
   case retiring(ContainerID)
-  /// The container was created for another instance type.
-  case kindMismatch(ContainerID, expected: String, actual: String)
+  /// The container's instance is already running as another type.
+  case instanceTypeMismatch(ContainerID)
   /// The container is retired and isolated, but its storage could not be erased yet.
   /// It stays marked, and the next `bootstrap()` retries it.
   case removalDeferred(ContainerID, any Swift.Error)
@@ -42,8 +42,8 @@ public enum ContainerRuntimeError: Swift.Error {
 
  A container is the unit that runs one copy of the app's body with its own configuration and
  storage, such as one login session. Several can run at once, for different environments, accounts,
- or scenes. Each container records which `ContainerInstance` type it was created for, so one
- runtime can hold containers of several kinds.
+ or scenes. A container opens as any `ContainerInstance` type whose configuration decodes from the
+ stored one; one runtime normally holds one type.
 
  ```swift
  let runtime = ContainerRuntime(
@@ -75,8 +75,6 @@ public final class ContainerRuntime {
 
     /// The container's identity, shared with its directory and its `ContainerScope`.
     public let id: ContainerID
-    /// The instance type the container was created for, as `String(reflecting:)` names it.
-    public let kind: String
     /// When the container was created. `entries` is sorted by it.
     public let createdAt: Date
     /// Where the instance is in its life. Observe it to show a container's state.
@@ -95,12 +93,10 @@ public final class ContainerRuntime {
 
     fileprivate init(
       id: ContainerID,
-      kind: String,
       encodedConfiguration: Data,
       createdAt: Date
     ) {
       self.id = id
-      self.kind = kind
       self.encodedConfiguration = encodedConfiguration
       self.createdAt = createdAt
     }
@@ -113,12 +109,9 @@ public final class ContainerRuntime {
       return instance as? Instance
     }
 
+    /// Decodes the stored configuration. It throws when the container was created with another configuration type.
     public func configuration<Configuration: Decodable>(as type: Configuration.Type) throws -> Configuration {
       try JSONDecoder().decode(Configuration.self, from: encodedConfiguration)
-    }
-
-    public func isKind<Instance: ContainerInstance>(of type: Instance.Type) -> Bool {
-      kind == ContainerRuntime.kind(of: type)
     }
 
   }
@@ -136,7 +129,6 @@ public final class ContainerRuntime {
     /// When the container was created.
     let createdAt: Date
     /// The instance type the container was created for, as `String(reflecting:)` names it.
-    let kind: String
     /// The configuration, JSON-encoded by its own type.
     let configuration: Data
   }
@@ -218,7 +210,7 @@ public final class ContainerRuntime {
         let data = try Data(contentsOf: metadataURL(for: id))
         let metadata = try JSONDecoder().decode(Metadata.self, from: data)
         loaded.append(
-          .init(id: id, kind: metadata.kind, encodedConfiguration: metadata.configuration, createdAt: metadata.createdAt)
+          .init(id: id, encodedConfiguration: metadata.configuration, createdAt: metadata.createdAt)
         )
       } catch {
         unreadable[id] = error
@@ -237,7 +229,6 @@ public final class ContainerRuntime {
     configuration: Instance.Configuration
   ) async throws -> Instance {
     let encodedConfiguration = try JSONEncoder().encode(configuration)
-    let kind = Self.kind(of: type)
     let context = try store.create()
     let createdAt = Date()
 
@@ -249,14 +240,14 @@ public final class ContainerRuntime {
       )
       try Data().write(to: preparingMarker(for: context.id))
       try JSONEncoder()
-        .encode(Metadata(createdAt: createdAt, kind: kind, configuration: encodedConfiguration))
+        .encode(Metadata(createdAt: createdAt, configuration: encodedConfiguration))
         .write(to: metadataURL(for: context.id), options: .atomic)
     } catch {
       try? await discard(context.id)
       throw error
     }
 
-    let entry = Entry(id: context.id, kind: kind, encodedConfiguration: encodedConfiguration, createdAt: createdAt)
+    let entry = Entry(id: context.id, encodedConfiguration: encodedConfiguration, createdAt: createdAt)
     entries.append(entry)
 
     let instance: Instance
@@ -327,7 +318,6 @@ public final class ContainerRuntime {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
     }
-    try checkKind(of: entry, is: type)
     let configuration = try entry.configuration(as: Instance.Configuration.self)
 
     do {
@@ -339,8 +329,6 @@ public final class ContainerRuntime {
   }
 
   private func start<Instance: ContainerInstance>(_ entry: Entry, as type: Instance.Type) async throws -> Instance {
-    try checkKind(of: entry, is: type)
-
     switch entry.phase {
     case .running(let instance):
       return try cast(instance, of: entry, to: type)
@@ -399,25 +387,15 @@ public final class ContainerRuntime {
     return try cast(instance, of: entry, to: type)
   }
 
-  private func checkKind<Instance: ContainerInstance>(of entry: Entry, is type: Instance.Type) throws {
-    guard entry.isKind(of: type) else {
-      throw ContainerRuntimeError.kindMismatch(entry.id, expected: Self.kind(of: type), actual: entry.kind)
-    }
-  }
-
   private func cast<Instance: ContainerInstance>(
     _ instance: any ContainerInstance,
     of entry: Entry,
     to type: Instance.Type
   ) throws -> Instance {
     guard let instance = instance as? Instance else {
-      throw ContainerRuntimeError.kindMismatch(entry.id, expected: Self.kind(of: type), actual: entry.kind)
+      throw ContainerRuntimeError.instanceTypeMismatch(entry.id)
     }
     return instance
-  }
-
-  fileprivate nonisolated static func kind<Instance: ContainerInstance>(of type: Instance.Type) -> String {
-    String(reflecting: type)
   }
 
   private func performRetirement(of entry: Entry) async throws {
