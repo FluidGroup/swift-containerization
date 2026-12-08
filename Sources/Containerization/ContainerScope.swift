@@ -12,7 +12,7 @@ public final class ContainerScope<Configuration: Sendable> {
   public let configuration: Configuration
   /// The app's files. The runtime creates it before building the instance and deletes it on retirement.
   public let directory: URL
-  /// The name for storage kept outside `directory`; see `ContainerResource`.
+  /// The name of the preferences domain, `<namespace>+<container ID>`. Use it to name other storage kept outside `directory`.
   public let resourceName: String
   /// The preferences domain named `resourceName`.
   public let defaults: UserDefaults

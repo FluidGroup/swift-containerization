@@ -114,7 +114,7 @@ public final class ContainerRuntime {
     public let removalFailures: [ContainerID: any Swift.Error]
     /// Containers kept on disk whose configuration could not be read. They are not restored.
     public let unreadable: [ContainerID: any Swift.Error]
-    /// Errors from erasing orphaned resources.
+    /// Errors from erasing preferences domains left without a container.
     public let orphanFailures: [any Swift.Error]
   }
 
@@ -131,12 +131,18 @@ public final class ContainerRuntime {
   @ObservationIgnored private let namespace: String
   @ObservationIgnored private let resources: [any ContainerResource]
 
-  /// - `namespace` prefixes every resource name, such as preferences domains and Keychain
-  ///   services. It must not contain `+`.
-  public init(
+  /// - `namespace` prefixes each container's preferences domain. It must not contain `+`.
+  ///
+  /// The runtime erases what it creates: the container's directory and its preferences domain.
+  /// Storage the app keeps elsewhere, such as Keychain items, is the app's to erase.
+  public convenience init(store: PersistentContainerStore, namespace: String) {
+    self.init(store: store, namespace: namespace, resources: [UserDefaultsResource()])
+  }
+
+  init(
     store: PersistentContainerStore,
     namespace: String,
-    resources: [any ContainerResource] = [UserDefaultsResource()]
+    resources: [any ContainerResource]
   ) {
     precondition(!namespace.isEmpty && !namespace.contains("+"), "A namespace must be non-empty and must not contain '+'.")
 

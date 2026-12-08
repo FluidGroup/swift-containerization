@@ -1,13 +1,13 @@
 import Foundation
-import Security
 
-/// Storage that a container owns outside its directory, such as a preferences domain or Keychain items.
+/// Storage that a container owns outside its directory. The runtime uses it for preferences domains;
+/// tests substitute a recording one.
 ///
 /// Each container and child scope has a resource name, `<namespace>+<container ID>` or
 /// `<namespace>+<container ID>+<group>+<child ID>`. A resource derives its storage from that
 /// name and erases it when the runtime removes the owner. `+` never occurs in a `ContainerID`,
 /// so a name always splits back into its parts.
-public protocol ContainerResource: Sendable {
+protocol ContainerResource: Sendable {
 
   /// Erases what this resource stored under `name`. Erasing absent data succeeds.
   func erase(name: String) throws
@@ -15,14 +15,14 @@ public protocol ContainerResource: Sendable {
   /// Erases data under names that start with `prefix` and whose container ID is not in `keeping`.
   ///
   /// The runtime calls it at bootstrap, for data left behind when a directory disappeared
-  /// without the runtime, for example Keychain items that survive reinstalling an iOS app.
+  /// without the runtime.
   func eraseOrphans(prefix: String, keeping: Set<ContainerID>) throws
 
 }
 
 extension ContainerResource {
 
-  public func eraseOrphans(prefix: String, keeping: Set<ContainerID>) throws {
+  func eraseOrphans(prefix: String, keeping: Set<ContainerID>) throws {
   }
 
 }
@@ -37,17 +37,14 @@ func containerID(inResourceName name: String, prefix: String) -> ContainerID? {
 }
 
 /// A `UserDefaults` suite named after the owner's resource name.
-public struct UserDefaultsResource: ContainerResource {
+struct UserDefaultsResource: ContainerResource {
 
-  public init() {
-  }
-
-  public func erase(name: String) throws {
+  func erase(name: String) throws {
     UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
   }
 
   /// Finds suites by their property list files in the app's preferences directory.
-  public func eraseOrphans(prefix: String, keeping: Set<ContainerID>) throws {
+  func eraseOrphans(prefix: String, keeping: Set<ContainerID>) throws {
     let preferences = URL.libraryDirectory.appending(path: "Preferences", directoryHint: .isDirectory)
 
     let files: [String]
@@ -64,64 +61,6 @@ public struct UserDefaultsResource: ContainerResource {
       }
       try erase(name: name)
     }
-  }
-
-}
-
-/// Generic-password Keychain items whose service is the owner's resource name.
-public struct KeychainResource: ContainerResource {
-
-  public enum Error: Swift.Error, Equatable {
-    case keychain(OSStatus)
-  }
-
-  private let accessGroup: String?
-
-  public init(accessGroup: String? = nil) {
-    self.accessGroup = accessGroup
-  }
-
-  public func erase(name: String) throws {
-    var query = baseQuery()
-    query[kSecAttrService as String] = name
-
-    let status = SecItemDelete(query as CFDictionary)
-    guard status == errSecSuccess || status == errSecItemNotFound else {
-      throw Error.keychain(status)
-    }
-  }
-
-  public func eraseOrphans(prefix: String, keeping: Set<ContainerID>) throws {
-    var query = baseQuery()
-    query[kSecMatchLimit as String] = kSecMatchLimitAll
-    query[kSecReturnAttributes as String] = true
-
-    var result: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
-    guard status != errSecItemNotFound else {
-      return
-    }
-    guard status == errSecSuccess else {
-      throw Error.keychain(status)
-    }
-
-    let services = Set(
-      (result as? [[String: Any]] ?? []).compactMap { $0[kSecAttrService as String] as? String }
-    )
-    for service in services {
-      guard let id = containerID(inResourceName: service, prefix: prefix), !keeping.contains(id) else {
-        continue
-      }
-      try erase(name: service)
-    }
-  }
-
-  private func baseQuery() -> [String: Any] {
-    var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword]
-    if let accessGroup {
-      query[kSecAttrAccessGroup as String] = accessGroup
-    }
-    return query
   }
 
 }

@@ -5,7 +5,7 @@ Run several copies of an app's body side by side, each with its own configuratio
 The `Containerization` module has two layers:
 
 - `PersistentContainerStore`: one private directory per `ContainerID`, with removal marked durably and finished at launch.
-- `ContainerRuntime`: builds an app-defined instance per container, shares it across scenes, owns its work, and erases its directory, preferences domain, and Keychain items on retirement.
+- `ContainerRuntime`: builds an app-defined instance per container, shares it across scenes, owns its work, and erases its directory and preferences domain on retirement. Other storage, such as Keychain items, stays with the app: name it after `scope.resourceName` and erase it in `shutdown()`.
 
 ## Usage
 
@@ -42,8 +42,7 @@ final class SessionUIContext: ContainerInstance {
 
 let runtime = ContainerRuntime(
   store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions")),
-  namespace: "com.example.app",
-  resources: [UserDefaultsResource(), KeychainResource()]
+  namespace: "com.example.app"
 )
 
 try await runtime.bootstrap()  // at launch
