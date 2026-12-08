@@ -1,7 +1,8 @@
 import Foundation
+import Security
 
-/// Storage that a container owns outside its directory. The runtime uses it for preferences domains;
-/// tests substitute a recording one.
+/// Storage that a container owns outside its directory. The runtime erases preferences domains and
+/// Keychain items; tests substitute a recording resource.
 ///
 /// Each container and child scope has a resource name, `<namespace>+<container ID>` or
 /// `<namespace>+<container ID>+<group>+<child ID>`. A resource derives its storage from that
@@ -61,6 +62,64 @@ struct UserDefaultsResource: ContainerResource {
       }
       try erase(name: name)
     }
+  }
+
+}
+
+/// Generic-password Keychain items whose service is the owner's resource name.
+struct KeychainResource: ContainerResource {
+
+  enum Error: Swift.Error, Equatable {
+    case keychain(OSStatus)
+  }
+
+  private let accessGroup: String?
+
+  init(accessGroup: String? = nil) {
+    self.accessGroup = accessGroup
+  }
+
+  func erase(name: String) throws {
+    var query = baseQuery()
+    query[kSecAttrService as String] = name
+
+    let status = SecItemDelete(query as CFDictionary)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      throw Error.keychain(status)
+    }
+  }
+
+  func eraseOrphans(prefix: String, keeping: Set<ContainerID>) throws {
+    var query = baseQuery()
+    query[kSecMatchLimit as String] = kSecMatchLimitAll
+    query[kSecReturnAttributes as String] = true
+
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    guard status != errSecItemNotFound else {
+      return
+    }
+    guard status == errSecSuccess else {
+      throw Error.keychain(status)
+    }
+
+    let services = Set(
+      (result as? [[String: Any]] ?? []).compactMap { $0[kSecAttrService as String] as? String }
+    )
+    for service in services {
+      guard let id = containerID(inResourceName: service, prefix: prefix), !keeping.contains(id) else {
+        continue
+      }
+      try erase(name: service)
+    }
+  }
+
+  private func baseQuery() -> [String: Any] {
+    var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword]
+    if let accessGroup {
+      query[kSecAttrAccessGroup as String] = accessGroup
+    }
+    return query
   }
 
 }

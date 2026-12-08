@@ -114,7 +114,7 @@ public final class ContainerRuntime {
     public let removalFailures: [ContainerID: any Swift.Error]
     /// Containers kept on disk whose configuration could not be read. They are not restored.
     public let unreadable: [ContainerID: any Swift.Error]
-    /// Errors from erasing preferences domains left without a container.
+    /// Errors from erasing preferences domains and Keychain items left without a container.
     public let orphanFailures: [any Swift.Error]
   }
 
@@ -131,12 +131,18 @@ public final class ContainerRuntime {
   @ObservationIgnored private let namespace: String
   @ObservationIgnored private let resources: [any ContainerResource]
 
-  /// - `namespace` prefixes each container's preferences domain. It must not contain `+`.
+  /// On retirement the runtime erases the container's directory, its preferences domain
+  /// (`scope.defaults`), and its generic-password Keychain items, the ones whose service is
+  /// `scope.resourceName`. At bootstrap it also erases such domains and items left without a container.
   ///
-  /// The runtime erases what it creates: the container's directory and its preferences domain.
-  /// Storage the app keeps elsewhere, such as Keychain items, is the app's to erase.
-  public convenience init(store: PersistentContainerStore, namespace: String) {
-    self.init(store: store, namespace: namespace, resources: [UserDefaultsResource()])
+  /// - `namespace` prefixes every resource name. It must not contain `+`.
+  /// - `keychainAccessGroup` limits Keychain erasure to one access group; `nil` uses the app's default.
+  public convenience init(store: PersistentContainerStore, namespace: String, keychainAccessGroup: String? = nil) {
+    self.init(
+      store: store,
+      namespace: namespace,
+      resources: [UserDefaultsResource(), KeychainResource(accessGroup: keychainAccessGroup)]
+    )
   }
 
   init(
