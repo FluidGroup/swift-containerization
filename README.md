@@ -58,7 +58,7 @@ Nested lifetimes, such as a credential slot inside a session, use `scope.childre
 
 ## Demo
 
-`Development/` holds an iPhone, iPad, and Mac app with several sessions, sign-in and logout, and one session per window.
+`Development/` holds an iPhone, iPad, and Mac app. A window with nothing selected shows the container picker: open or end a saved container, or create one for an environment. The toolbar menu switches containers or returns to the picker, and each window can show a different container.
 
 ```bash
 cd Development && mise x -- tuist generate

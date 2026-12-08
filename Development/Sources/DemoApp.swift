@@ -40,9 +40,6 @@ final class AppUIContext {
     let task = Task {
       do {
         try await runtime.bootstrap()
-        if runtime.entries.isEmpty {
-          _ = try await runtime.create(SessionUIContext.self, configuration: .init(environment: .production))
-        }
       } catch {
         print("Bootstrap failed: \(error)")
       }

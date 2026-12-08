@@ -1,13 +1,14 @@
 import Containerization
 import SwiftUI
 
-/// One window. Its selection is the window's own value, so each iPad window can show a different session.
+/// One window. Its selection is the window's own value, so each iPad or Mac window can show a different container.
+///
+/// With nothing selected, the window shows the container picker. The toolbar menu switches containers
+/// or returns to the picker.
 struct SceneRootView: View {
 
   let appContext: AppUIContext
   @Binding var selectedID: String?
-
-  @State private var isShowingSessions = false
 
   private var selectedEntry: ContainerRuntime.Entry? {
     guard let selectedID, let id = try? ContainerID(selectedID) else {
@@ -24,31 +25,142 @@ struct SceneRootView: View {
         } else if let selectedEntry {
           SessionView(runtime: appContext.runtime, entry: selectedEntry, selectedID: $selectedID)
             .id(selectedEntry.id)
-        } else {
-          ContentUnavailableView {
-            Label("No Session", systemImage: "square.dashed")
-          } actions: {
-            Button("Choose a Session") {
-              isShowingSessions = true
+            .toolbar {
+              ContainersMenu(runtime: appContext.runtime, selectedID: $selectedID)
             }
-          }
+        } else {
+          ContainerSelectionView(runtime: appContext.runtime, selectedID: $selectedID)
         }
       }
-      .toolbar {
-        Button("Sessions", systemImage: "square.stack") {
-          isShowingSessions = true
-        }
-      }
-    }
-    .sheet(isPresented: $isShowingSessions) {
-      SessionListView(runtime: appContext.runtime, selectedID: $selectedID)
     }
     .task {
       await appContext.bootstrap()
-      if selectedID == nil {
-        selectedID = appContext.runtime.entries.first?.id.rawValue
+    }
+  }
+
+}
+
+/// Lists retained containers to open or end, and creates a new one for a chosen environment.
+private struct ContainerSelectionView: View {
+
+  let runtime: ContainerRuntime
+  @Binding var selectedID: String?
+
+  @State private var environment: DemoEnvironment = .production
+  @State private var isCreating = false
+  @Environment(\.openWindow) private var openWindow
+  @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
+
+  var body: some View {
+    Form {
+      Section {
+        if runtime.entries.isEmpty {
+          Text("No containers yet. Create one below.")
+            .foregroundStyle(.secondary)
+        } else {
+          ForEach(runtime.entries) { entry in
+            HStack {
+              SessionRow(entry: entry)
+              Button("Open") {
+                selectedID = entry.id.rawValue
+              }
+              .buttonStyle(.borderedProminent)
+              Menu {
+                if supportsMultipleWindows {
+                  Button("Open in New Window", systemImage: "macwindow.badge.plus") {
+                    openWindow(value: entry.id.rawValue)
+                  }
+                }
+                Button("End", systemImage: "trash", role: .destructive) {
+                  Task {
+                    try? await runtime.retire(entry.id)
+                  }
+                }
+              } label: {
+                Image(systemName: "ellipsis.circle")
+              }
+              .menuStyle(.button)
+              .buttonStyle(.borderless)
+              .fixedSize()
+            }
+          }
+        }
+      } header: {
+        Text("Saved Containers")
+      }
+
+      Section {
+        Picker("Environment", selection: $environment) {
+          ForEach(DemoEnvironment.allCases, id: \.self) { environment in
+            Text(environment.rawValue.capitalized).tag(environment)
+          }
+        }
+        Button("Create Container") {
+          create()
+        }
+        .disabled(isCreating)
+      } header: {
+        Text("New Container")
+      } footer: {
+        Text("Each container has its own directory, UserDefaults, and Keychain items. Sign in after opening it.")
       }
     }
+    .formStyle(.grouped)
+    .navigationTitle("Containers")
+  }
+
+  private func create() {
+    isCreating = true
+    Task {
+      defer {
+        isCreating = false
+      }
+      let context = try await runtime.create(SessionUIContext.self, configuration: .init(environment: environment))
+      selectedID = context.scope.id.rawValue
+    }
+  }
+
+}
+
+/// Switches the window to another container, ends the shown one, or returns to the picker.
+private struct ContainersMenu: View {
+
+  let runtime: ContainerRuntime
+  @Binding var selectedID: String?
+
+  var body: some View {
+    Menu("Containers", systemImage: "square.stack") {
+      Button("Choose or Create Container…") {
+        selectedID = nil
+      }
+      Divider()
+      ForEach(runtime.entries) { entry in
+        Button {
+          selectedID = entry.id.rawValue
+        } label: {
+          Text(label(for: entry))
+          if entry.id.rawValue == selectedID {
+            Image(systemName: "checkmark")
+          }
+        }
+        .disabled(entry.id.rawValue == selectedID)
+      }
+      if let selectedID, let id = try? ContainerID(selectedID) {
+        Divider()
+        Button("End This Container", role: .destructive) {
+          self.selectedID = nil
+          Task {
+            try? await runtime.retire(id)
+          }
+        }
+      }
+    }
+  }
+
+  private func label(for entry: ContainerRuntime.Entry) -> String {
+    let configuration = try? entry.configuration(as: SessionUIContext.Configuration.self)
+    let environment = configuration?.environment.rawValue.capitalized ?? "Unknown"
+    return "\(environment) · \(entry.id.rawValue.prefix(8))"
   }
 
 }
@@ -139,68 +251,9 @@ private struct SessionDetailView: View {
 
 }
 
-private struct SessionListView: View {
-
-  let runtime: ContainerRuntime
-  @Binding var selectedID: String?
-
-  @Environment(\.dismiss) private var dismiss
-  @Environment(\.openWindow) private var openWindow
-  @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
-
-  var body: some View {
-    NavigationStack {
-      List {
-        Section("Retained") {
-          ForEach(runtime.entries) { entry in
-            Button {
-              selectedID = entry.id.rawValue
-              dismiss()
-            } label: {
-              SessionRow(entry: entry, isSelected: entry.id.rawValue == selectedID)
-            }
-            .swipeActions {
-              Button("Retire", role: .destructive) {
-                Task {
-                  try? await runtime.retire(entry.id)
-                }
-              }
-              if supportsMultipleWindows {
-                Button("New Window") {
-                  openWindow(value: entry.id.rawValue)
-                }
-              }
-            }
-          }
-        }
-
-        Section("New") {
-          ForEach(DemoEnvironment.allCases, id: \.self) { environment in
-            Button("Create \(environment.rawValue.capitalized) Session") {
-              Task {
-                let context = try await runtime.create(SessionUIContext.self, configuration: .init(environment: environment))
-                selectedID = context.scope.id.rawValue
-                dismiss()
-              }
-            }
-          }
-        }
-      }
-      .navigationTitle("Sessions")
-      .toolbar {
-        Button("Done") {
-          dismiss()
-        }
-      }
-    }
-  }
-
-}
-
 private struct SessionRow: View {
 
   let entry: ContainerRuntime.Entry
-  let isSelected: Bool
 
   var body: some View {
     HStack {
@@ -214,9 +267,6 @@ private struct SessionRow: View {
       Text(status)
         .font(.caption)
         .foregroundStyle(.secondary)
-      if isSelected {
-        Image(systemName: "checkmark")
-      }
     }
   }
 
