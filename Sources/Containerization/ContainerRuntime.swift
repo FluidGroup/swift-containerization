@@ -73,15 +73,24 @@ public final class ContainerRuntime {
       case retiring
     }
 
+    /// The container's identity, shared with its directory and its `ContainerScope`.
     public let id: ContainerID
     /// The instance type the container was created for, as `String(reflecting:)` names it.
     public let kind: String
+    /// When the container was created. `entries` is sorted by it.
     public let createdAt: Date
+    /// Where the instance is in its life. Observe it to show a container's state.
     public fileprivate(set) var phase: Phase = .idle
 
+    /// The configuration as written in `container.json`. It stays encoded because the runtime
+    /// learns the configuration's type only when someone asks for the instance or calls `configuration(as:)`.
     @ObservationIgnored fileprivate let encodedConfiguration: Data
+    /// The scope handed to the instance being built or running, kept so retirement can close and drain it.
+    /// `nil` before the first build and after a failed one.
     @ObservationIgnored fileprivate var scope: (any ContainerScopeLifecycle)?
+    /// The build in flight. Concurrent `instance(_:for:)` calls await this one task instead of building twice.
     @ObservationIgnored fileprivate var startTask: Task<any ContainerInstance, any Swift.Error>?
+    /// The retirement in flight. Concurrent `retire(_:)` calls join it. It also keeps the entry alive until retirement finishes.
     @ObservationIgnored fileprivate var retireTask: Task<Void, any Swift.Error>?
 
     fileprivate init(
@@ -124,16 +133,23 @@ public final class ContainerRuntime {
   }
 
   private struct Metadata: Codable {
+    /// When the container was created.
     let createdAt: Date
+    /// The instance type the container was created for, as `String(reflecting:)` names it.
     let kind: String
+    /// The configuration, JSON-encoded by its own type.
     let configuration: Data
   }
 
   /// Retained containers in creation order.
   public private(set) var entries: [Entry] = []
 
+  /// The directories of the containers. The runtime creates, marks and removes containers through it.
   @ObservationIgnored private let store: PersistentContainerStore
+  /// The prefix of every resource name, so this runtime's preferences domains and Keychain items never collide with others.
   @ObservationIgnored private let namespace: String
+  /// Storage outside the directories that retirement and bootstrap erase: preferences domains and Keychain items.
+  /// Tests substitute a recording resource.
   @ObservationIgnored private let resources: [any ContainerResource]
 
   /// On retirement the runtime erases the container's directory, its preferences domain

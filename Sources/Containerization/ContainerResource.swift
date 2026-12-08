@@ -73,6 +73,7 @@ struct KeychainResource: ContainerResource {
     case keychain(OSStatus)
   }
 
+  /// The Keychain access group to erase in, or `nil` for the app's default group.
   private let accessGroup: String?
 
   init(accessGroup: String? = nil) {

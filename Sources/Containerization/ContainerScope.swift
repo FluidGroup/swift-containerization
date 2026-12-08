@@ -8,7 +8,9 @@ import Foundation
 @MainActor
 public final class ContainerScope<Configuration: Sendable> {
 
+  /// The container's identity.
   public let id: ContainerID
+  /// The configuration the container was created with. It never changes; create a new container for another one.
   public let configuration: Configuration
   /// The app's files. The runtime creates it before building the instance and deletes it on retirement.
   public let directory: URL
@@ -19,8 +21,12 @@ public final class ContainerScope<Configuration: Sendable> {
 
   public private(set) var isActive = true
 
+  /// The container's directory itself, which holds `directory` (`Data`), child scopes (`Children`) and the runtime's files.
   private let containerDirectory: URL
+  /// Passed on to child scopes, so removing a child erases its preferences domain and Keychain items too.
   private let resources: [any ContainerResource]
+  /// Work admitted by `task(priority:operation:)` that has not finished. Retirement cancels and awaits all of it.
+  /// Each task removes its own entry when it finishes.
   private var tasks: [UUID: Task<Void, Never>] = [:]
 
   init(
@@ -129,8 +135,11 @@ public struct ContainerChildren: Sendable {
 
   public struct Child: Sendable {
 
+    /// The child's identity within its group.
     public let id: ContainerID
+    /// The child's private directory. Removing the child deletes it.
     public let directory: URL
+    /// The name for the child's storage outside `directory`: `<namespace>+<container ID>+<group>+<child ID>`.
     public let resourceName: String
 
     /// The preferences domain named `resourceName`.
@@ -143,8 +152,11 @@ public struct ContainerChildren: Sendable {
 
   }
 
+  /// The directories of this group's children, under `<container>/Children/<group>`.
   private let store: PersistentContainerStore
+  /// `<namespace>+<container ID>+<group>+`. A child's resource name is this prefix plus its ID.
   private let resourcePrefix: String
+  /// Storage outside the directories to erase when a child is removed.
   private let resources: [any ContainerResource]
 
   init(store: PersistentContainerStore, resourcePrefix: String, resources: [any ContainerResource]) {

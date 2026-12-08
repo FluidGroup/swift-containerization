@@ -24,6 +24,7 @@ public struct PersistentContainerStore: Sendable {
   /// Reserved name of the empty file that marks a container for removal.
   private static let removalMarkerName = ".removal-marker"
 
+  /// The directory that holds one subdirectory per container, named by its ID.
   private let rootDirectory: URL
 
   public init(rootDirectory: URL) {
