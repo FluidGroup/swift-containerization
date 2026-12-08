@@ -19,7 +19,7 @@ struct DemoApp: App {
 @Observable
 final class AppUIContext {
 
-  let runtime: ContainerRuntime<SessionUIContext>
+  let runtime: ContainerRuntime
   private(set) var isReady = false
 
   @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
@@ -41,7 +41,7 @@ final class AppUIContext {
       do {
         try await runtime.bootstrap()
         if runtime.entries.isEmpty {
-          _ = try await runtime.create(.init(environment: .production))
+          _ = try await runtime.create(SessionUIContext.self, configuration: .init(environment: .production))
         }
       } catch {
         print("Bootstrap failed: \(error)")

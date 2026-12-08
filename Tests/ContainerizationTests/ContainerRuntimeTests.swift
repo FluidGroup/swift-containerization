@@ -21,13 +21,13 @@ final class ContainerRuntimeTests {
 
   @Test
   func restoresAContainerAfterRelaunch() async throws {
-    let session = try await makeRuntime().create(.init(environment: "production"))
+    let session = try await makeRuntime().create(Session.self, configuration: .init(environment: "production"))
     session.scope.defaults.set(3, forKey: "count")
     try Data([1]).write(to: session.scope.directory.appending(path: "note"))
 
     let relaunched = makeRuntime()
     try await relaunched.bootstrap()
-    let restored = try await relaunched.instance(for: session.scope.id)
+    let restored = try await relaunched.instance(Session.self, for: session.scope.id)
 
     #expect(relaunched.entries.map(\.id) == [session.scope.id])
     #expect(restored !== session)
@@ -37,10 +37,27 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func refusesAnInstanceOfAnotherKind() async throws {
+    let runtime = makeRuntime()
+    let session = try await runtime.create(Session.self, configuration: .init(environment: "production"))
+    let guest = try await runtime.create(Guest.self, configuration: .init())
+
+    await #expect(throws: ContainerRuntimeError.self) {
+      try await runtime.instance(Guest.self, for: session.scope.id)
+    }
+
+    let relaunched = makeRuntime()
+    try await relaunched.bootstrap()
+    #expect(relaunched.entries.map { $0.isKind(of: Guest.self) } == [false, true])
+    #expect(try await relaunched.instance(Guest.self, for: guest.scope.id) !== guest)
+    #expect(try relaunched.entries[0].configuration(as: Session.Configuration.self).environment == "production")
+  }
+
+  @Test
   func containersKeepSeparateStorage() async throws {
     let runtime = makeRuntime()
-    let first = try await runtime.create(.init(environment: "production"))
-    let second = try await runtime.create(.init(environment: "production"))
+    let first = try await runtime.create(Session.self, configuration: .init(environment: "production"))
+    let second = try await runtime.create(Session.self, configuration: .init(environment: "production"))
     first.scope.defaults.set(1, forKey: "count")
 
     #expect(first.scope.directory != second.scope.directory)
@@ -54,7 +71,7 @@ final class ContainerRuntimeTests {
     let runtime = makeRuntime()
 
     await #expect(throws: Session.BuildFailure.self) {
-      try await runtime.create(.init(environment: "production", failsToBuild: true))
+      try await runtime.create(Session.self, configuration: .init(environment: "production", failsToBuild: true))
     }
 
     let leftover = try #require(Session.lastResourceName)
@@ -65,7 +82,7 @@ final class ContainerRuntimeTests {
 
   @Test
   func bootstrapDiscardsAnUnfinishedCreation() async throws {
-    let session = try await makeRuntime().create(.init(environment: "production"))
+    let session = try await makeRuntime().create(Session.self, configuration: .init(environment: "production"))
     let container = session.scope.directory.deletingLastPathComponent()
     try Data().write(to: container.appending(path: "preparing"))
 
@@ -79,7 +96,7 @@ final class ContainerRuntimeTests {
   @Test
   func retirementDrainsWorkBeforeErasingStorage() async throws {
     let runtime = makeRuntime()
-    let session = try await runtime.create(.init(environment: "production"))
+    let session = try await runtime.create(Session.self, configuration: .init(environment: "production"))
     let scope = session.scope
     let directory = scope.directory
     scope.defaults.set(1, forKey: "count")
@@ -103,13 +120,13 @@ final class ContainerRuntimeTests {
 
   @Test
   func concurrentRequestsShareOneBuild() async throws {
-    let id = try await makeRuntime().create(.init(environment: "production")).scope.id
+    let id = try await makeRuntime().create(Session.self, configuration: .init(environment: "production")).scope.id
     let relaunched = makeRuntime()
     try await relaunched.bootstrap()
     Session.reset()
 
-    async let first = relaunched.instance(for: id)
-    async let second = relaunched.instance(for: id)
+    async let first = relaunched.instance(Session.self, for: id)
+    async let second = relaunched.instance(Session.self, for: id)
     let instances = try await [first, second]
 
     #expect(Session.builds == 1)
@@ -119,10 +136,10 @@ final class ContainerRuntimeTests {
   @Test
   func replacementStartsAFreshContainerWithTheSameConfiguration() async throws {
     let runtime = makeRuntime()
-    let old = try await runtime.create(.init(environment: "staging"))
+    let old = try await runtime.create(Session.self, configuration: .init(environment: "staging"))
     old.scope.defaults.set(1, forKey: "count")
 
-    let replacement = try await runtime.replace(old.scope.id)
+    let replacement = try await runtime.replace(Session.self, for: old.scope.id)
 
     #expect(replacement.scope.id != old.scope.id)
     #expect(replacement.scope.configuration == .init(environment: "staging"))
@@ -134,7 +151,7 @@ final class ContainerRuntimeTests {
   @Test
   func retiringAContainerErasesItsChildren() async throws {
     let runtime = makeRuntime()
-    let session = try await runtime.create(.init(environment: "production"))
+    let session = try await runtime.create(Session.self, configuration: .init(environment: "production"))
     let slots = session.scope.children("slots")
     let kept = try slots.create()
     let removed = try slots.create()
@@ -156,7 +173,7 @@ final class ContainerRuntimeTests {
   func aFailedErasureIsRetriedAtTheNextBootstrap() async throws {
     let resource = RecordingResource(failuresLeft: 1)
     let runtime = makeRuntime(resources: [resource])
-    let session = try await runtime.create(.init(environment: "production"))
+    let session = try await runtime.create(Session.self, configuration: .init(environment: "production"))
     let container = session.scope.directory.deletingLastPathComponent()
 
     await #expect(throws: ContainerRuntimeError.self) {
@@ -175,14 +192,14 @@ final class ContainerRuntimeTests {
   @Test
   func bootstrapKeepsResourcesOfStoredContainers() async throws {
     let resource = RecordingResource(failuresLeft: 0)
-    let session = try await makeRuntime(resources: [resource]).create(.init(environment: "production"))
+    let session = try await makeRuntime(resources: [resource]).create(Session.self, configuration: .init(environment: "production"))
 
     try await makeRuntime(resources: [resource]).bootstrap()
 
     #expect(resource.orphanSweeps == [.init(prefix: namespace + "+", keeping: [session.scope.id])])
   }
 
-  private func makeRuntime(resources: [any ContainerResource] = [UserDefaultsResource()]) -> ContainerRuntime<Session> {
+  private func makeRuntime(resources: [any ContainerResource] = [UserDefaultsResource()]) -> ContainerRuntime {
     .init(store: .init(rootDirectory: root), namespace: namespace, resources: resources)
   }
 
@@ -223,6 +240,19 @@ private final class Session: ContainerInstance {
 
   func shutdown() async {
     didShutdown = true
+  }
+
+}
+
+@MainActor
+private final class Guest: ContainerInstance {
+
+  struct Configuration: Codable, Sendable {}
+
+  let scope: ContainerScope<Configuration>
+
+  init(scope: ContainerScope<Configuration>) async throws {
+    self.scope = scope
   }
 
 }

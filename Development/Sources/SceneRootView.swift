@@ -9,7 +9,7 @@ struct SceneRootView: View {
 
   @State private var isShowingSessions = false
 
-  private var selectedEntry: ContainerRuntime<SessionUIContext>.Entry? {
+  private var selectedEntry: ContainerRuntime.Entry? {
     guard let selectedID, let id = try? ContainerID(selectedID) else {
       return nil
     }
@@ -55,8 +55,8 @@ struct SceneRootView: View {
 
 private struct SessionView: View {
 
-  let runtime: ContainerRuntime<SessionUIContext>
-  let entry: ContainerRuntime<SessionUIContext>.Entry
+  let runtime: ContainerRuntime
+  let entry: ContainerRuntime.Entry
   @Binding var selectedID: String?
 
   var body: some View {
@@ -64,8 +64,10 @@ private struct SessionView: View {
       switch entry.phase {
       case .idle, .starting:
         ProgressView()
-      case .running(let context):
-        SessionDetailView(runtime: runtime, context: context, selectedID: $selectedID)
+      case .running(let instance):
+        if let context = instance as? SessionUIContext {
+          SessionDetailView(runtime: runtime, context: context, selectedID: $selectedID)
+        }
       case .failed(let error):
         ContentUnavailableView("Failed to Start", systemImage: "exclamationmark.triangle", description: Text(String(describing: error)))
       case .retiring:
@@ -73,7 +75,7 @@ private struct SessionView: View {
       }
     }
     .task {
-      _ = try? await runtime.instance(for: entry.id)
+      _ = try? await runtime.instance(SessionUIContext.self, for: entry.id)
     }
   }
 
@@ -81,7 +83,7 @@ private struct SessionView: View {
 
 private struct SessionDetailView: View {
 
-  let runtime: ContainerRuntime<SessionUIContext>
+  let runtime: ContainerRuntime
   @Bindable var context: SessionUIContext
   @Binding var selectedID: String?
 
@@ -128,7 +130,7 @@ private struct SessionDetailView: View {
   private func logOut() {
     let id = context.scope.id
     Task {
-      let replacement = try await runtime.replace(id)
+      let replacement = try await runtime.replace(SessionUIContext.self, for: id)
       if selectedID == id.rawValue {
         selectedID = replacement.scope.id.rawValue
       }
@@ -139,7 +141,7 @@ private struct SessionDetailView: View {
 
 private struct SessionListView: View {
 
-  let runtime: ContainerRuntime<SessionUIContext>
+  let runtime: ContainerRuntime
   @Binding var selectedID: String?
 
   @Environment(\.dismiss) private var dismiss
@@ -176,7 +178,7 @@ private struct SessionListView: View {
           ForEach(DemoEnvironment.allCases, id: \.self) { environment in
             Button("Create \(environment.rawValue.capitalized) Session") {
               Task {
-                let context = try await runtime.create(.init(environment: environment))
+                let context = try await runtime.create(SessionUIContext.self, configuration: .init(environment: environment))
                 selectedID = context.scope.id.rawValue
                 dismiss()
               }
@@ -197,13 +199,13 @@ private struct SessionListView: View {
 
 private struct SessionRow: View {
 
-  let entry: ContainerRuntime<SessionUIContext>.Entry
+  let entry: ContainerRuntime.Entry
   let isSelected: Bool
 
   var body: some View {
     HStack {
       VStack(alignment: .leading) {
-        Text(entry.configuration.environment.rawValue.capitalized)
+        Text(environment)
         Text(String(entry.id.rawValue.prefix(8)))
           .font(.caption.monospaced())
           .foregroundStyle(.secondary)
@@ -218,14 +220,19 @@ private struct SessionRow: View {
     }
   }
 
+  private var environment: String {
+    let configuration = try? entry.configuration(as: SessionUIContext.Configuration.self)
+    return configuration?.environment.rawValue.capitalized ?? "Unknown"
+  }
+
   private var status: String {
     switch entry.phase {
     case .idle:
       "Not started"
     case .starting:
       "Starting"
-    case .running(let context):
-      switch context.authentication {
+    case .running:
+      switch entry.instance(as: SessionUIContext.self)?.authentication ?? .signedOut {
       case .signedOut:
         "Signed out"
       case .signingIn:

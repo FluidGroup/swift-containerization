@@ -40,18 +40,20 @@ final class SessionUIContext: ContainerInstance {
 
 }
 
-let runtime = ContainerRuntime<SessionUIContext>(
+let runtime = ContainerRuntime(
   store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions")),
   namespace: "com.example.app",
   resources: [UserDefaultsResource(), KeychainResource()]
 )
 
-try await runtime.bootstrap()                                 // at launch
-let session = try await runtime.create(.init(environment: .production))
-let same = try await runtime.instance(for: session.scope.id)  // from another scene
-let next = try await runtime.replace(session.scope.id)        // logout
-try await runtime.retire(next.scope.id)                       // remove for good
+try await runtime.bootstrap()  // at launch
+let session = try await runtime.create(SessionUIContext.self, configuration: .init(environment: .production))
+let same = try await runtime.instance(SessionUIContext.self, for: session.scope.id)  // from another scene
+let next = try await runtime.replace(SessionUIContext.self, for: session.scope.id)   // logout
+try await runtime.retire(next.scope.id)                                              // remove for good
 ```
+
+The runtime is not generic: each container records the `ContainerInstance` type it was created for, so one runtime can hold several kinds, such as signed-in sessions and a guest. Asking for a container as another type throws `ContainerRuntimeError.kindMismatch`. `Entry.isKind(of:)` and `Entry.configuration(as:)` read a container's kind and configuration before its instance is built.
 
 Nested lifetimes, such as a credential slot inside a session, use `scope.children("slots")`.
 

@@ -81,7 +81,7 @@ public final class ContainerScope<Configuration: Sendable> {
       preconditionFailure("A child group name must be a valid container ID: \(group)")
     }
     return .init(
-      store: .init(rootDirectory: Self.childrenRoot(in: containerDirectory, group: validGroup)),
+      store: .init(rootDirectory: ContainerScopeLayout.childrenRoot(in: containerDirectory, group: validGroup)),
       resourcePrefix: "\(resourceName)+\(validGroup)+",
       resources: resources
     )
@@ -101,7 +101,20 @@ public final class ContainerScope<Configuration: Sendable> {
     }
   }
 
-  nonisolated static func childrenRoot(in containerDirectory: URL, group: ContainerID) -> URL {
+}
+
+/// What the runtime needs from a scope without knowing its configuration type.
+@MainActor
+protocol ContainerScopeLifecycle: AnyObject {
+  func close()
+  func drain() async
+}
+
+extension ContainerScope: ContainerScopeLifecycle {}
+
+enum ContainerScopeLayout {
+
+  static func childrenRoot(in containerDirectory: URL, group: ContainerID) -> URL {
     containerDirectory
       .appending(path: "Children", directoryHint: .isDirectory)
       .appending(path: group.rawValue, directoryHint: .isDirectory)
