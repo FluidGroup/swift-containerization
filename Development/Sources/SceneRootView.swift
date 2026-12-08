@@ -21,7 +21,7 @@ struct SceneRootView: View {
     NavigationStack {
       Group {
         if !appContext.isReady {
-          ProgressView()
+          StatusForm(title: "Loading containers", detail: nil, showsProgress: true)
         } else if let selectedEntry {
           SessionView(runtime: appContext.runtime, entry: selectedEntry, selectedID: $selectedID)
             .id(selectedEntry.id)
@@ -175,15 +175,15 @@ private struct SessionView: View {
     Group {
       switch entry.phase {
       case .idle, .starting:
-        ProgressView()
+        StatusForm(title: "Starting", detail: nil, showsProgress: true)
       case .running(let instance):
         if let context = instance as? SessionUIContext {
           SessionDetailView(runtime: runtime, context: context, selectedID: $selectedID)
         }
       case .failed(let error):
-        ContentUnavailableView("Failed to Start", systemImage: "exclamationmark.triangle", description: Text(String(describing: error)))
+        StatusForm(title: "Failed to start", detail: String(describing: error), showsProgress: false)
       case .retiring:
-        ProgressView("Closing")
+        StatusForm(title: "Closing", detail: nil, showsProgress: true)
       }
     }
     .task {
@@ -235,6 +235,7 @@ private struct SessionDetailView: View {
         TextField("Memo (file)", text: $context.memo, axis: .vertical)
       }
     }
+    .formStyle(.grouped)
     .navigationTitle(context.scope.configuration.environment.rawValue.capitalized)
   }
 
@@ -247,6 +248,33 @@ private struct SessionDetailView: View {
         selectedID = replacement.scope.id.rawValue
       }
     }
+  }
+
+}
+
+/// A one-row form for a state with nothing to edit, such as loading or a failed start.
+private struct StatusForm: View {
+
+  let title: String
+  let detail: String?
+  let showsProgress: Bool
+
+  var body: some View {
+    Form {
+      Section {
+        LabeledContent(title) {
+          if showsProgress {
+            ProgressView()
+          }
+        }
+        if let detail {
+          Text(detail)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
+      }
+    }
+    .formStyle(.grouped)
   }
 
 }
