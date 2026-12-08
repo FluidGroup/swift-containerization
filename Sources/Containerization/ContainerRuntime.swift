@@ -84,7 +84,12 @@ public final class ContainerRuntime {
     @ObservationIgnored fileprivate var startTask: Task<any ContainerInstance, any Swift.Error>?
     @ObservationIgnored fileprivate var retireTask: Task<Void, any Swift.Error>?
 
-    fileprivate init(id: ContainerID, kind: String, encodedConfiguration: Data, createdAt: Date) {
+    fileprivate init(
+      id: ContainerID,
+      kind: String,
+      encodedConfiguration: Data,
+      createdAt: Date
+    ) {
       self.id = id
       self.kind = kind
       self.encodedConfiguration = encodedConfiguration
