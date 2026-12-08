@@ -1,4 +1,4 @@
-import ContainerRuntime
+import Containerization
 import SwiftUI
 
 /// One window. Its selection is the window's own value, so each iPad window can show a different session.

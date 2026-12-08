@@ -24,7 +24,7 @@ let project = Project(
       ]),
       sources: ["Sources/**"],
       dependencies: [
-        .package(product: "ContainerRuntime"),
+        .package(product: "Containerization"),
       ]
     ),
   ]

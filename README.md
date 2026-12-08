@@ -2,13 +2,15 @@
 
 Run several copies of an app's body side by side, each with its own configuration and storage, and end any of them cleanly. Logging out replaces the whole container, so the next login starts from nothing the previous one left behind.
 
-- **Containerization**: one private directory per `ContainerID`, with removal marked durably and finished at launch.
-- **ContainerRuntime**: builds an app-defined instance per container, shares it across scenes, owns its work, and erases its directory, preferences domain, and Keychain items on retirement.
+The `Containerization` module has two layers:
+
+- `PersistentContainerStore`: one private directory per `ContainerID`, with removal marked durably and finished at launch.
+- `ContainerRuntime`: builds an app-defined instance per container, shares it across scenes, owns its work, and erases its directory, preferences domain, and Keychain items on retirement.
 
 ## Usage
 
 ```swift
-import ContainerRuntime
+import Containerization
 
 /// The root of one session's context tree. The container comes first; services are built from its scope.
 @MainActor

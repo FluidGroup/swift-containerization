@@ -13,24 +13,12 @@ let package = Package(
       name: "Containerization",
       targets: ["Containerization"]
     ),
-    .library(
-      name: "ContainerRuntime",
-      targets: ["ContainerRuntime"]
-    ),
   ],
   targets: [
     .target(name: "Containerization"),
-    .target(
-      name: "ContainerRuntime",
-      dependencies: ["Containerization"]
-    ),
     .testTarget(
       name: "ContainerizationTests",
       dependencies: ["Containerization"]
-    ),
-    .testTarget(
-      name: "ContainerRuntimeTests",
-      dependencies: ["ContainerRuntime"]
     ),
   ]
 )

@@ -230,7 +230,7 @@ public struct PersistentContainerStore: Sendable {
     }
   }
 
-  package func containerDirectory(for id: ContainerID) -> URL {
+  func containerDirectory(for id: ContainerID) -> URL {
     directory(for: id)
   }
 

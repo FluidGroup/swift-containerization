@@ -1,4 +1,3 @@
-import Containerization
 import Foundation
 
 /// What the runtime hands to one container's instance: its identity, configuration, storage, and work admission.
