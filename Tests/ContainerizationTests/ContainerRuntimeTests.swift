@@ -67,13 +67,14 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func aFailedBuildDiscardsTheNewContainer() async throws {
+  func aFailedStartShutsDownAndDiscardsTheNewContainer() async throws {
     let runtime = makeRuntime()
 
     await #expect(throws: Session.BuildFailure.self) {
       try await runtime.create(Session.self, configuration: .init(environment: "production", failsToBuild: true))
     }
 
+    #expect(Session.shutdowns == 1)
     let leftover = try #require(Session.lastResourceName)
     #expect(runtime.entries.isEmpty)
     #expect(try PersistentContainerStore(rootDirectory: root).list().isEmpty)
@@ -243,16 +244,19 @@ private final class Session: ContainerInstance {
   let scope: ContainerScope<Configuration>
   var didShutdown = false
 
-  init(scope: ContainerScope<Configuration>) async throws {
+  init(scope: ContainerScope<Configuration>) throws {
     Self.builds += 1
     Self.lastResourceName = scope.resourceName
     scope.defaults.set(true, forKey: "built")
+    self.scope = scope
+  }
+
+  func start() async throws {
     await Task.yield()
 
     if scope.configuration.failsToBuild {
       throw BuildFailure()
     }
-    self.scope = scope
   }
 
   static func reset() {
@@ -277,7 +281,7 @@ private final class Guest: ContainerInstance {
 
   let scope: ContainerScope<Configuration>
 
-  init(scope: ContainerScope<Configuration>) async throws {
+  init(scope: ContainerScope<Configuration>) throws {
     self.scope = scope
   }
 
@@ -287,7 +291,7 @@ private final class Guest: ContainerInstance {
 @MainActor
 private final class Other: ContainerInstance {
 
-  init(scope: ContainerScope<Session.Configuration>) async throws {
+  init(scope: ContainerScope<Session.Configuration>) throws {
   }
 
 }

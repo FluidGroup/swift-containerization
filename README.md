@@ -24,9 +24,14 @@ final class SessionUIContext: ContainerInstance {
   let scope: ContainerScope<Configuration>
   private let services: SessionServices
 
-  init(scope: ContainerScope<Configuration>) async throws {
+  init(scope: ContainerScope<Configuration>) throws {
     self.scope = scope
     self.services = SessionServices(directory: scope.directory, defaults: scope.defaults)
+  }
+
+  /// Runs before the session is shown. Throwing fails the start, and the runtime calls `shutdown()`.
+  func start() async throws {
+    try await services.restoreAccount()
   }
 
   func signIn() {

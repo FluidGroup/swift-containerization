@@ -5,15 +5,25 @@ import Observation
 ///
 /// The runtime builds it for a new container, or again after a relaunch for a retained one.
 /// One instance exists per container in the process, shared by every scene that shows it.
+///
+/// Its life has three steps, each called once: `init(scope:)`, `start()`, then `shutdown()`.
 @MainActor
 public protocol ContainerInstance: AnyObject, Sendable {
 
   associatedtype Configuration: Codable & Sendable
 
-  /// Builds the instance. Throwing from a new container discards that container.
-  init(scope: ContainerScope<Configuration>) async throws
+  /// Builds the object graph from the scope, such as services and stores. Keep it free of waiting;
+  /// work that awaits belongs in `start()`.
+  init(scope: ContainerScope<Configuration>) throws
 
-  /// Saves and stops the app's own work before the runtime erases the container.
+  /// Begins the instance's work, such as restoring a signed-in account. The instance becomes
+  /// `running` only after it returns.
+  ///
+  /// Throwing fails the start: the runtime calls `shutdown()`, then drains the scope. A new
+  /// container is discarded; a restored one stays, and the next `instance(_:for:)` builds again.
+  func start() async throws
+
+  /// Saves and stops the app's own work before the runtime erases the container, or after `start()` failed.
   ///
   /// The scope already admits no new tasks; the runtime cancels and awaits its tasks afterwards.
   func shutdown() async
@@ -21,6 +31,9 @@ public protocol ContainerInstance: AnyObject, Sendable {
 }
 
 extension ContainerInstance {
+
+  public func start() async throws {
+  }
 
   public func shutdown() async {
   }
@@ -371,7 +384,14 @@ public final class ContainerRuntime {
       entry.scope = scope
       entry.phase = .starting
       task = Task {
-        try await Instance(scope: scope)
+        let instance = try Instance(scope: scope)
+        do {
+          try await instance.start()
+        } catch {
+          await instance.shutdown()
+          throw error
+        }
+        return instance
       }
       entry.work = .starting(task)
     }

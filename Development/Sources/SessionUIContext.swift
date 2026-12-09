@@ -37,7 +37,7 @@ final class SessionUIContext: ContainerInstance {
     }
   }
 
-  init(scope: ContainerScope<Configuration>) async throws {
+  init(scope: ContainerScope<Configuration>) throws {
     let services = SessionServices(scope: scope)
     self.scope = scope
     self.services = services
