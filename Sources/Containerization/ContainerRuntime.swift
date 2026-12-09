@@ -86,10 +86,8 @@ public final class ContainerRuntime {
     /// The scope handed to the instance being built or running, kept so retirement can close and drain it.
     /// `nil` before the first build and after a failed one.
     @ObservationIgnored fileprivate var scope: (any ContainerScopeLifecycle)?
-    /// The build in flight. Concurrent `instance(_:for:)` calls await this one task instead of building twice.
-    @ObservationIgnored fileprivate var startTask: Task<any ContainerInstance, any Swift.Error>?
-    /// The retirement in flight. Concurrent `retire(_:)` calls join it. It also keeps the entry alive until retirement finishes.
-    @ObservationIgnored fileprivate var retireTask: Task<Void, any Swift.Error>?
+    /// The build or the retirement in flight; never both, because retirement takes over a build.
+    @ObservationIgnored fileprivate var work: Work = .none
 
     fileprivate init(
       id: ContainerID,
@@ -114,6 +112,15 @@ public final class ContainerRuntime {
       try JSONDecoder().decode(Configuration.self, from: encodedConfiguration)
     }
 
+  }
+
+  /// What an entry is doing in the background.
+  fileprivate enum Work {
+    case none
+    /// Concurrent `instance(_:for:)` calls await this one task instead of building twice.
+    case starting(Task<any ContainerInstance, any Swift.Error>)
+    /// Concurrent `retire(_:)` calls join this task. It also keeps the entry alive until retirement finishes.
+    case retiring(Task<Void, any Swift.Error>)
   }
 
   public struct BootstrapReport {
@@ -296,14 +303,27 @@ public final class ContainerRuntime {
       return
     }
 
-    if let retireTask = entry.retireTask {
-      return try await retireTask.value
+    let build: Task<any ContainerInstance, any Swift.Error>?
+    switch entry.work {
+    case .retiring(let task):
+      return try await task.value
+    case .starting(let task):
+      build = task
+    case .none:
+      build = nil
     }
 
+    try store.markAsRemoval(entry.id)
+
+    let previous = entry.phase
+    let scope = entry.scope
+    entry.phase = .retiring
+    scope?.close()
+
     let task = Task {
-      try await performRetirement(of: entry)
+      try await performRetirement(of: entry, previous: previous, build: build, scope: scope)
     }
-    entry.retireTask = task
+    entry.work = .retiring(task)
     try await task.value
   }
 
@@ -339,8 +359,8 @@ public final class ContainerRuntime {
     }
 
     let task: Task<any ContainerInstance, any Swift.Error>
-    if let startTask = entry.startTask {
-      task = startTask
+    if case .starting(let build) = entry.work {
+      task = build
     } else {
       let scope = ContainerScope(
         id: entry.id,
@@ -354,31 +374,27 @@ public final class ContainerRuntime {
       task = Task {
         try await Instance(scope: scope)
       }
-      entry.startTask = task
+      entry.work = .starting(task)
     }
 
     let instance: any ContainerInstance
     do {
       instance = try await task.value
     } catch {
-      if entry.startTask == task {
-        entry.startTask = nil
-        if case .starting = entry.phase {
-          entry.phase = .failed(error)
-          let scope = entry.scope
-          entry.scope = nil
-          scope?.close()
-          await scope?.drain()
-        }
+      if isCurrentBuild(task, of: entry) {
+        entry.work = .none
+        entry.phase = .failed(error)
+        let scope = entry.scope
+        entry.scope = nil
+        scope?.close()
+        await scope?.drain()
       }
       throw error
     }
 
-    if entry.startTask == task {
-      entry.startTask = nil
-      if case .starting = entry.phase {
-        entry.phase = .running(instance)
-      }
+    if isCurrentBuild(task, of: entry) {
+      entry.work = .none
+      entry.phase = .running(instance)
     }
 
     guard case .running = entry.phase else {
@@ -398,25 +414,27 @@ public final class ContainerRuntime {
     return instance
   }
 
-  private func performRetirement(of entry: Entry) async throws {
-    do {
-      try store.markAsRemoval(entry.id)
-    } catch {
-      entry.retireTask = nil
-      throw error
+  /// A build is current while retirement has not taken it over.
+  private func isCurrentBuild(_ task: Task<any ContainerInstance, any Swift.Error>, of entry: Entry) -> Bool {
+    guard case .starting(let current) = entry.work else {
+      return false
     }
+    return current == task
+  }
 
-    let previous = entry.phase
-    let scope = entry.scope
-    entry.phase = .retiring
-    scope?.close()
-
+  /// Finishes a retirement that `retire(_:)` began: admission is closed and the phase is `retiring`.
+  private func performRetirement(
+    of entry: Entry,
+    previous: Entry.Phase,
+    build: Task<any ContainerInstance, any Swift.Error>?,
+    scope: (any ContainerScopeLifecycle)?
+  ) async throws {
     let instance: (any ContainerInstance)? =
       switch previous {
       case .running(let instance):
         instance
       case .starting:
-        try? await entry.startTask?.value
+        try? await build?.value
       case .idle, .failed, .retiring:
         nil
       }

@@ -134,6 +134,27 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func retiringDuringABuildTakesItOver() async throws {
+    let id = try await makeRuntime().create(Session.self, configuration: .init(environment: "production")).scope.id
+    let relaunched = makeRuntime()
+    try await relaunched.bootstrap()
+    Session.reset()
+
+    let build = Task {
+      try await relaunched.instance(Session.self, for: id)
+    }
+    await Task.yield()
+    try await relaunched.retire(id)
+
+    await #expect(throws: ContainerRuntimeError.self) {
+      try await build.value
+    }
+    #expect(Session.builds == 1)
+    #expect(Session.shutdowns == 1)
+    #expect(relaunched.entries.isEmpty)
+  }
+
+  @Test
   func replacementStartsAFreshContainerWithTheSameConfiguration() async throws {
     let runtime = makeRuntime()
     let old = try await runtime.create(Session.self, configuration: .init(environment: "staging"))
@@ -216,6 +237,7 @@ private final class Session: ContainerInstance {
   struct BuildFailure: Error {}
 
   static var builds = 0
+  static var shutdowns = 0
   static var lastResourceName: String?
 
   let scope: ContainerScope<Configuration>
@@ -235,10 +257,12 @@ private final class Session: ContainerInstance {
 
   static func reset() {
     builds = 0
+    shutdowns = 0
     lastResourceName = nil
   }
 
   func shutdown() async {
+    Self.shutdowns += 1
     didShutdown = true
   }
 
