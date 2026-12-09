@@ -54,6 +54,40 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func anEntryStartsRunsAndShutsDown() async throws {
+    let id = try await makeRuntime().create(Session.self, configuration: .init(environment: "production")).scope.id
+    let runtime = makeRuntime()
+    try await runtime.bootstrap()
+    Session.reset()
+    Session.holdsStart = true
+
+    let entry = try #require(runtime.entry(for: id))
+    #expect(isIdle(entry.phase))
+
+    let build = Task {
+      try await runtime.instance(Session.self, for: id)
+    }
+    while Session.pendingStart == nil {
+      await Task.yield()
+    }
+    #expect(isStarting(entry.phase))
+    #expect(Session.events == ["init", "start"])
+
+    Session.pendingStart?.resume()
+    let session = try await build.value
+    #expect(entry.instance(as: Session.self) === session)
+    #expect(session.scope.isActive)
+    #expect(Session.events == ["init", "start"])
+
+    try await runtime.retire(id)
+
+    #expect(Session.events == ["init", "start", "shutdown"])
+    #expect(isRetiring(entry.phase))
+    #expect(!session.scope.isActive)
+    #expect(runtime.entries.isEmpty)
+  }
+
+  @Test
   func containersKeepSeparateStorage() async throws {
     let runtime = makeRuntime()
     let first = try await runtime.create(Session.self, configuration: .init(environment: "production"))
@@ -221,6 +255,27 @@ final class ContainerRuntimeTests {
     #expect(resource.orphanSweeps == [.init(prefix: namespace + "+", keeping: [session.scope.id])])
   }
 
+  private func isIdle(_ phase: ContainerRuntime.Entry.Phase) -> Bool {
+    if case .idle = phase {
+      return true
+    }
+    return false
+  }
+
+  private func isStarting(_ phase: ContainerRuntime.Entry.Phase) -> Bool {
+    if case .starting = phase {
+      return true
+    }
+    return false
+  }
+
+  private func isRetiring(_ phase: ContainerRuntime.Entry.Phase) -> Bool {
+    if case .retiring = phase {
+      return true
+    }
+    return false
+  }
+
   private func makeRuntime(resources: [any ContainerResource] = [UserDefaultsResource()]) -> ContainerRuntime {
     .init(store: .init(rootDirectory: root), namespace: namespace, resources: resources)
   }
@@ -240,18 +295,31 @@ private final class Session: ContainerInstance {
   static var builds = 0
   static var shutdowns = 0
   static var lastResourceName: String?
+  /// The lifecycle calls in the order they happened.
+  static var events: [String] = []
+  /// When true, `start()` waits until a test resumes `pendingStart`.
+  static var holdsStart = false
+  /// The continuation of a `start()` held by `holdsStart`.
+  static var pendingStart: CheckedContinuation<Void, Never>?
 
   let scope: ContainerScope<Configuration>
   var didShutdown = false
 
   init(scope: ContainerScope<Configuration>) throws {
     Self.builds += 1
+    Self.events.append("init")
     Self.lastResourceName = scope.resourceName
     scope.defaults.set(true, forKey: "built")
     self.scope = scope
   }
 
   func start() async throws {
+    Self.events.append("start")
+    if Self.holdsStart {
+      await withCheckedContinuation { continuation in
+        Self.pendingStart = continuation
+      }
+    }
     await Task.yield()
 
     if scope.configuration.failsToBuild {
@@ -263,9 +331,13 @@ private final class Session: ContainerInstance {
     builds = 0
     shutdowns = 0
     lastResourceName = nil
+    events = []
+    holdsStart = false
+    pendingStart = nil
   }
 
   func shutdown() async {
+    Self.events.append("shutdown")
     Self.shutdowns += 1
     didShutdown = true
   }
