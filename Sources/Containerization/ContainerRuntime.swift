@@ -86,8 +86,8 @@ public final class ContainerRuntime {
     /// The scope handed to the instance being built or running, kept so retirement can close and drain it.
     /// `nil` before the first build and after a failed one.
     @ObservationIgnored fileprivate var scope: (any ContainerScopeLifecycle)?
-    /// The build or the retirement in flight; never both, because retirement takes over a build.
-    @ObservationIgnored fileprivate var work: Work = .none
+    /// The build or the retirement in flight, or `nil` when neither runs. Never both, because retirement takes over a build.
+    @ObservationIgnored fileprivate var work: Work?
 
     fileprivate init(
       id: ContainerID,
@@ -116,7 +116,6 @@ public final class ContainerRuntime {
 
   /// What an entry is doing in the background.
   fileprivate enum Work {
-    case none
     /// Concurrent `instance(_:for:)` calls await this one task instead of building twice.
     case starting(Task<any ContainerInstance, any Swift.Error>)
     /// Concurrent `retire(_:)` calls join this task. It also keeps the entry alive until retirement finishes.
@@ -309,7 +308,7 @@ public final class ContainerRuntime {
       return try await task.value
     case .starting(let task):
       build = task
-    case .none:
+    case nil:
       build = nil
     }
 
@@ -382,7 +381,7 @@ public final class ContainerRuntime {
       instance = try await task.value
     } catch {
       if isCurrentBuild(task, of: entry) {
-        entry.work = .none
+        entry.work = nil
         entry.phase = .failed(error)
         let scope = entry.scope
         entry.scope = nil
@@ -393,7 +392,7 @@ public final class ContainerRuntime {
     }
 
     if isCurrentBuild(task, of: entry) {
-      entry.work = .none
+      entry.work = nil
       entry.phase = .running(instance)
     }
 
