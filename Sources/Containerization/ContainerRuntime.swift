@@ -196,15 +196,14 @@ public final class ContainerRuntime {
   /// Recovers storage left by an earlier process and loads the retained containers. Call it once at launch.
   ///
   /// It discards containers whose creation never finished, erases retired ones and their
-  /// resources, erases orphaned resources, and retries removal of retired child scopes.
-  /// Instances are built later, on demand.
+  /// resources, and erases orphaned resources. Instances are built later, on demand.
   @discardableResult
   public func bootstrap() async throws -> BootstrapReport {
     for id in try store.list() where FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
       try store.markAsRemoval(id)
     }
 
-    var removalFailures = try await store.removeMarkedContainers(beforeRemoving: eraser())
+    let removalFailures = try await store.removeMarkedContainers(beforeRemoving: eraser())
 
     let live = try store.list()
     let keeping = Set(live).union(removalFailures.keys)
@@ -221,11 +220,6 @@ public final class ContainerRuntime {
     var loaded: [Entry] = []
     for id in live {
       do {
-        for children in childGroups(of: id) {
-          for (childID, error) in try await children.removeMarkedChildren() {
-            removalFailures[childID] = error
-          }
-        }
         let data = try Data(contentsOf: metadataURL(for: id))
         let metadata = try JSONDecoder().decode(Metadata.self, from: data)
         loaded.append(
@@ -377,9 +371,8 @@ public final class ContainerRuntime {
       let scope = ContainerScope(
         id: entry.id,
         configuration: try entry.configuration(as: Instance.Configuration.self),
-        containerDirectory: containerDirectory(for: entry.id),
-        resourceName: resourceName(for: entry.id),
-        resources: resources
+        directory: dataDirectory(for: entry.id),
+        resourceName: resourceName(for: entry.id)
       )
       entry.scope = scope
       entry.phase = .starting
@@ -474,41 +467,12 @@ public final class ContainerRuntime {
     try await store.removeMarkedContainer(id, beforeRemoving: eraser())
   }
 
-  /// Erases the resources of a container and of every child scope in it.
+  /// Erases what a container stored outside its directory.
   private func eraser() -> @Sendable (ContainerID) throws -> Void {
-    { [store, namespace, resources] id in
-      let container = store.containerDirectory(for: id)
-      let children = container.appending(path: "Children", directoryHint: .isDirectory)
-      let owner = "\(namespace)+\(id.rawValue)"
-
-      for group in Self.validNames(in: children) {
-        let groupDirectory = children.appending(path: group.rawValue, directoryHint: .isDirectory)
-        for child in Self.validNames(in: groupDirectory) {
-          for resource in resources {
-            try resource.erase(name: "\(owner)+\(group)+\(child)")
-          }
-        }
-      }
-
+    { [namespace, resources] id in
       for resource in resources {
-        try resource.erase(name: owner)
+        try resource.erase(name: "\(namespace)+\(id.rawValue)")
       }
-    }
-  }
-
-  private nonisolated static func validNames(in directory: URL) -> [ContainerID] {
-    let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-    return names.compactMap { try? ContainerID($0) }
-  }
-
-  private func childGroups(of id: ContainerID) -> [ContainerChildren] {
-    let children = containerDirectory(for: id).appending(path: "Children", directoryHint: .isDirectory)
-    return Self.validNames(in: children).map { group in
-      .init(
-        store: .init(rootDirectory: ContainerScopeLayout.childrenRoot(in: containerDirectory(for: id), group: group)),
-        resourcePrefix: "\(resourceName(for: id))+\(group)+",
-        resources: resources
-      )
     }
   }
 

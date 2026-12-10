@@ -4,10 +4,8 @@ import Security
 /// Storage that a container owns outside its directory. The runtime erases preferences domains and
 /// Keychain items; tests substitute a recording resource.
 ///
-/// Each container and child scope has a resource name, `<namespace>+<container ID>` or
-/// `<namespace>+<container ID>+<group>+<child ID>`. A resource derives its storage from that
-/// name and erases it when the runtime removes the owner. `+` never occurs in a `ContainerID`,
-/// so a name always splits back into its parts.
+/// Each container has a resource name, `<namespace>+<container ID>`. A resource derives its
+/// storage from that name and erases it when the runtime removes the container.
 protocol ContainerResource: Sendable {
 
   /// Erases what this resource stored under `name`. Erasing absent data succeeds.
@@ -33,11 +31,10 @@ func containerID(inResourceName name: String, prefix: String) -> ContainerID? {
   guard name.hasPrefix(prefix) else {
     return nil
   }
-  let rest = name.dropFirst(prefix.count)
-  return try? ContainerID(String(rest.prefix { $0 != "+" }))
+  return try? ContainerID(String(name.dropFirst(prefix.count)))
 }
 
-/// A `UserDefaults` suite named after the owner's resource name.
+/// A `UserDefaults` suite named after the container's resource name.
 struct UserDefaultsResource: ContainerResource {
 
   func erase(name: String) throws {
@@ -66,7 +63,7 @@ struct UserDefaultsResource: ContainerResource {
 
 }
 
-/// Generic-password Keychain items whose service is the owner's resource name.
+/// Generic-password Keychain items whose service is the container's resource name.
 struct KeychainResource: ContainerResource {
 
   enum Error: Swift.Error, Equatable {

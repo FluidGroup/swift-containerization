@@ -205,27 +205,6 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func retiringAContainerErasesItsChildren() async throws {
-    let runtime = makeRuntime()
-    let session = try await runtime.create(Session.self, configuration: .init(environment: "production"))
-    let slots = session.scope.children("slots")
-    let kept = try slots.create()
-    let removed = try slots.create()
-    kept.defaults.set(1, forKey: "token")
-    removed.defaults.set(2, forKey: "token")
-
-    try await slots.remove(removed.id)
-
-    #expect(try slots.list() == [kept.id])
-    #expect(UserDefaults(suiteName: removed.resourceName)?.object(forKey: "token") == nil)
-    #expect(kept.defaults.integer(forKey: "token") == 1)
-
-    try await runtime.retire(session.scope.id)
-
-    #expect(UserDefaults(suiteName: kept.resourceName)?.object(forKey: "token") == nil)
-  }
-
-  @Test
   func aFailedErasureIsRetriedAtTheNextBootstrap() async throws {
     let resource = RecordingResource(failuresLeft: 1)
     let runtime = makeRuntime(resources: [resource])

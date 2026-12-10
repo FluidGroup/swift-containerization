@@ -59,8 +59,6 @@ try await runtime.retire(next.scope.id)                                         
 
 The runtime is not generic: `create`, `instance` and `replace` take the instance type, and a container opens as that type when its stored configuration decodes as the type's `Configuration`. `Entry.configuration(as:)` reads the configuration before the instance is built. Keep one instance type per runtime; use another runtime, with its own namespace and directory, for another kind.
 
-Nested lifetimes, such as a credential slot inside a session, use `scope.children("slots")`.
-
 ## Demo
 
 `Development/` holds an iPhone, iPad, and Mac app. A window with nothing selected shows the container picker: open or end a saved container, or create one for an environment. The toolbar menu switches containers or returns to the picker, and each window can show a different container.
