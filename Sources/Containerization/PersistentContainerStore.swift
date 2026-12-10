@@ -34,11 +34,11 @@ public struct PersistentContainerStore: Sendable {
   /// Issues a new UUID-backed ID and creates its container.
   ///
   /// An ID whose path is already taken is discarded and another one is issued.
-  public func create() throws -> ContainerContext {
+  public func create() throws -> ContainerLocation {
     try create(issuingID: { .init(UUID()) })
   }
 
-  func create(issuingID: () -> ContainerID) throws -> ContainerContext {
+  func create(issuingID: () -> ContainerID) throws -> ContainerLocation {
     while true {
       do {
         return try create(issuingID())
@@ -51,7 +51,7 @@ public struct PersistentContainerStore: Sendable {
   /// Creates the directory for a new container with POSIX permissions `0700`.
   ///
   /// Fails with `Error.alreadyExists` when the container exists, leaving it untouched.
-  public func create(_ id: ContainerID) throws -> ContainerContext {
+  public func create(_ id: ContainerID) throws -> ContainerLocation {
     let directory = directory(for: id)
 
     try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
@@ -77,7 +77,7 @@ public struct PersistentContainerStore: Sendable {
   }
 
   /// Opens an existing container without creating or changing anything.
-  public func load(_ id: ContainerID) throws -> ContainerContext {
+  public func load(_ id: ContainerID) throws -> ContainerLocation {
     switch try entry(for: id) {
     case .container:
       return .init(id: id, directory: directory(for: id))
@@ -93,7 +93,7 @@ public struct PersistentContainerStore: Sendable {
   /// Loads the container, or creates it when it does not exist yet.
   ///
   /// Concurrent calls for one ID converge on the same container.
-  public func prepare(_ id: ContainerID) throws -> ContainerContext {
+  public func prepare(_ id: ContainerID) throws -> ContainerLocation {
     do {
       return try load(id)
     } catch Error.notFound {

@@ -242,25 +242,25 @@ public final class ContainerRuntime {
     configuration: Instance.Configuration
   ) async throws -> Instance {
     let encodedConfiguration = try JSONEncoder().encode(configuration)
-    let context = try store.create()
+    let location = try store.create()
     let createdAt = Date()
 
     do {
       try FileManager.default.createDirectory(
-        at: dataDirectory(for: context.id),
+        at: dataDirectory(for: location.id),
         withIntermediateDirectories: false,
         attributes: [.posixPermissions: 0o700]
       )
-      try Data().write(to: preparingMarker(for: context.id))
+      try Data().write(to: preparingMarker(for: location.id))
       try JSONEncoder()
         .encode(Metadata(createdAt: createdAt, configuration: encodedConfiguration))
-        .write(to: metadataURL(for: context.id), options: .atomic)
+        .write(to: metadataURL(for: location.id), options: .atomic)
     } catch {
-      try? await discard(context.id)
+      try? await discard(location.id)
       throw error
     }
 
-    let entry = Entry(id: context.id, encodedConfiguration: encodedConfiguration, createdAt: createdAt)
+    let entry = Entry(id: location.id, encodedConfiguration: encodedConfiguration, createdAt: createdAt)
     entries.append(entry)
 
     let instance: Instance
@@ -268,14 +268,14 @@ public final class ContainerRuntime {
       instance = try await start(entry, as: type)
     } catch {
       entries.removeAll { $0 === entry }
-      try? await discard(context.id)
+      try? await discard(location.id)
       throw error
     }
 
     do {
-      try FileManager.default.removeItem(at: preparingMarker(for: context.id))
+      try FileManager.default.removeItem(at: preparingMarker(for: location.id))
     } catch {
-      try? await retire(context.id)
+      try? await retire(location.id)
       throw error
     }
 

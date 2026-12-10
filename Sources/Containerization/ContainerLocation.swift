@@ -1,10 +1,10 @@
 import Foundation
 
-/// A container whose directory the store has validated.
+/// Where one stored container lives: a directory the store has validated.
 ///
-/// Only `PersistentContainerStore` creates a context, so holding one means the
+/// Only `PersistentContainerStore` creates a location, so holding one means the
 /// directory existed and was not marked for removal when the store returned it.
-public struct ContainerContext: Hashable, Sendable {
+public struct ContainerLocation: Hashable, Sendable {
 
   /// The container's identity, which is also the name of its directory.
   public let id: ContainerID
