@@ -148,9 +148,11 @@ final class ContainerRuntimeTests {
     let probe = WorkProbe()
 
     context.task {
+      await probe.start()
       try? await Task.sleep(for: .seconds(60))
       await probe.finish(directoryExisted: FileManager.default.fileExists(atPath: directory.path))
     }
+    await probe.waitUntilStarted()
     try await runtime.retire(context.id)
 
     #expect(await probe.directoryExistedAtFinish == true)
@@ -161,6 +163,29 @@ final class ContainerRuntimeTests {
     #expect(runtime.entries.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: directory.path))
     #expect(UserDefaults(suiteName: context.resourceName)?.object(forKey: "count") == nil)
+  }
+
+  @Test
+  func retirementAwaitsWorkThatNewerWorkReplaced() async throws {
+    let runtime = makeRuntime()
+    let context = try await runtime.create(.init(environment: "production")).context
+    let directory = context.directory
+    let probe = WorkProbe()
+
+    context.task(key: "load", mode: .dropCurrent) {
+      await probe.start()
+      // Ignores cancellation, as a call into an SDK might.
+      await Task.detached {
+        try? await Task.sleep(for: .milliseconds(200))
+      }.value
+      await probe.finish(directoryExisted: FileManager.default.fileExists(atPath: directory.path))
+    }
+    await probe.waitUntilStarted()
+    context.task(key: "load", mode: .dropCurrent) {
+    }
+    try await runtime.retire(context.id)
+
+    #expect(await probe.directoryExistedAtFinish == true)
   }
 
   @Test
@@ -353,6 +378,17 @@ private final class Guest: ContainerInstance {
 private actor WorkProbe {
 
   private(set) var directoryExistedAtFinish: Bool?
+  private var hasStarted = false
+
+  func start() {
+    hasStarted = true
+  }
+
+  func waitUntilStarted() async {
+    while !hasStarted {
+      await Task.yield()
+    }
+  }
 
   func finish(directoryExisted: Bool) {
     directoryExistedAtFinish = directoryExisted

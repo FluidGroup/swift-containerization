@@ -1,0 +1,24 @@
+{
+  "originHash" : "526749624d5e3870d2f3f5107875a9df15ce7af26711ff9e4b1bf147485fbc66",
+  "pins" : [
+    {
+      "identity" : "swift-collections",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-collections.git",
+      "state" : {
+        "revision" : "1fafba0208bc3daf47ecd707fc41d2f40c4337e7",
+        "version" : "1.7.7"
+      }
+    },
+    {
+      "identity" : "swift-concurrency-task-manager",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/VergeGroup/swift-concurrency-task-manager.git",
+      "state" : {
+        "revision" : "3fca583902ebfae5515c34de8c44c69ff0d58ee4",
+        "version" : "3.3.0"
+      }
+    }
+  ],
+  "version" : 3
+}

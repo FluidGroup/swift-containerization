@@ -67,7 +67,7 @@ final class SessionUIContext: ContainerInstance {
       guard let account = try? await services.authenticate(as: account) else {
         return
       }
-      await self?.finishSignIn(as: account)
+      self?.finishSignIn(as: account)
     }
   }
 

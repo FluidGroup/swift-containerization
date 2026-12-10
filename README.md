@@ -7,6 +7,8 @@ The `Containerization` module has two layers:
 - `PersistentContainerStore`: one private directory per `ContainerID`, with removal marked durably and finished at launch.
 - `ContainerRuntime`: builds an app-defined instance per container, shares it across scenes, owns its work, and erases its directory, preferences domain, and Keychain items on retirement. Store Keychain items as generic passwords whose service is `containerContext.resourceName`.
 
+Work started with `containerContext.task` runs on [swift-concurrency-task-manager](https://github.com/VergeGroup/swift-concurrency-task-manager). Pass `key` and `mode` to control overlapping work, such as `task(key: "refresh", mode: .dropIfBusy)`. Retirement cancels all of it and waits for it to finish.
+
 ## Usage
 
 ```swift
@@ -37,7 +39,7 @@ final class SessionUIContext: ContainerInstance {
   func signIn() {
     containerContext.task { [weak self, services] in
       let account = try? await services.signIn()
-      await self?.containerContext.ifActive {
+      self?.containerContext.ifActive {
         // Commit only if the session is still alive.
       }
     }

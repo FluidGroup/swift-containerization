@@ -1,9 +1,10 @@
+import ConcurrencyTaskManager
 import Foundation
 
 /// What one container's instance runs on: its identity, configuration, storage, and work admission.
 ///
 /// The context stays fixed for the container's whole life. Once the runtime starts retiring the
-/// container, `isActive` turns false, `task(priority:operation:)` admits nothing, and
+/// container, `isActive` turns false, `task(key:mode:_:)` admits nothing, and
 /// `ifActive(_:)` rejects late results.
 @MainActor
 public final class ContainerContext<Configuration: Sendable> {
@@ -21,9 +22,9 @@ public final class ContainerContext<Configuration: Sendable> {
 
   public private(set) var isActive = true
 
-  /// Work admitted by `task(priority:operation:)` that has not finished. Retirement cancels and awaits all of it.
-  /// Each task removes its own entry when it finishes.
-  private var tasks: [UUID: Task<Void, Never>] = [:]
+  /// Runs the work admitted by `task(key:mode:_:)`. Retirement cancels and awaits all of it.
+  /// It stays private because it would also accept work after the container closed.
+  private let taskManager = TaskManager()
 
   init(
     id: ContainerID,
@@ -43,25 +44,23 @@ public final class ContainerContext<Configuration: Sendable> {
   }
 
   /// Starts work owned by this container. Retirement cancels it and waits for it to finish
-  /// before deleting any storage.
+  /// before deleting any storage. Work cancelled before it started never runs.
   ///
   /// Returns `nil` without running `operation` once the container is retiring.
+  ///
+  /// - Parameters:
+  ///   - key: Work with the same key runs one at a time. By default each call is independent.
+  ///   - mode: What to do when the key already has work: replace it, wait for it, or drop the new one.
   @discardableResult
-  public func task(
-    priority: TaskPriority? = nil,
-    operation: @escaping @Sendable () async -> Void
-  ) -> Task<Void, Never>? {
+  public func task<Return>(
+    key: TaskKey = .distinct(),
+    mode: TaskManager.Mode = .dropCurrent,
+    @_inheritActorContext _ operation: @Sendable @escaping @isolated(any) () async throws -> Return
+  ) -> Task<Return, any Error>? {
     guard isActive else {
       return nil
     }
-
-    let key = UUID()
-    let task = Task(priority: priority) { [weak self] in
-      await operation()
-      self?.tasks[key] = nil
-    }
-    tasks[key] = task
-    return task
+    return taskManager.task(key: key, mode: mode, operation)
   }
 
   /// Runs `body` only while the container is active. Use it where a result commits to shared state.
@@ -77,13 +76,8 @@ public final class ContainerContext<Configuration: Sendable> {
   }
 
   func drain() async {
-    let pending = Array(tasks.values)
-    for task in pending {
-      task.cancel()
-    }
-    for task in pending {
-      await task.value
-    }
+    taskManager.cancelAll()
+    await taskManager.waitForAll()
   }
 
 }
