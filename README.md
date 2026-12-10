@@ -14,7 +14,7 @@ Work started with `containerContext.task` runs on [swift-concurrency-task-manage
 ```swift
 import Containerization
 
-/// The root of one session's context tree. The container comes first; services are built from its context.
+/// The root of one session's context tree. Its initializer takes whatever the app needs.
 @MainActor
 @Observable
 final class SessionUIContext: ContainerInstance {
@@ -23,12 +23,10 @@ final class SessionUIContext: ContainerInstance {
     let environment: Environment
   }
 
-  let containerContext: ContainerContext<Configuration>
   private let services: SessionServices
 
-  init(containerContext: ContainerContext<Configuration>) {
-    self.containerContext = containerContext
-    self.services = SessionServices(directory: containerContext.directory, defaults: containerContext.defaults)
+  init(services: SessionServices) {
+    self.services = services
   }
 
   /// Runs before the session is shown. Throwing fails the start, and the runtime calls `shutdown()`.
@@ -36,11 +34,23 @@ final class SessionUIContext: ContainerInstance {
     try await services.restoreAccount()
   }
 
-  func signIn() {
-    containerContext.task { [weak self, services] in
-      let account = try? await services.signIn()
-      self?.containerContext.ifActive {
-        // Commit only if the session is still alive.
+}
+
+/// Built from the container's context, so its storage and work end with the container.
+@MainActor
+final class SessionServices {
+
+  private let containerContext: ContainerContext<SessionUIContext.Configuration>
+
+  init(containerContext: ContainerContext<SessionUIContext.Configuration>) {
+    self.containerContext = containerContext
+  }
+
+  func refresh() {
+    containerContext.task(key: "refresh", mode: .dropIfBusy) { [self] in
+      let profile = try await fetchProfile()
+      containerContext.ifActive {
+        // Store the profile only if the session is still alive.
       }
     }
   }
@@ -51,14 +61,14 @@ let runtime = ContainerRuntime(
   store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions")),
   namespace: "com.example.app"
 ) { context in
-  SessionUIContext(containerContext: context)
+  SessionUIContext(services: SessionServices(containerContext: context))
 }
 
 try await runtime.bootstrap()  // at launch
-let session = try await runtime.create(.init(environment: .production))
-let same = try await runtime.instance(for: session.containerContext.id)  // from another scene
-let next = try await runtime.replace(session.containerContext.id)        // logout
-try await runtime.retire(next.containerContext.id)                       // remove for good
+let entry = try await runtime.create(.init(environment: .production))
+let session = try await runtime.instance(for: entry.id)  // the shared instance, from any scene
+let next = try await runtime.replace(entry.id)           // logout
+try await runtime.retire(next.id)                        // remove for good
 ```
 
 The closure passed to `ContainerRuntime` builds every instance: for a new container, for one restored after a relaunch, and for a replacement. Capture what all containers share in it. `Entry.configuration` is readable before the instance is built. A stored container whose configuration no longer decodes stays on disk, and `bootstrap()` reports it as unreadable. A runtime holds one instance type; use another runtime, with its own namespace and directory, for another kind.

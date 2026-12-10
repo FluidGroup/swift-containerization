@@ -59,12 +59,12 @@ public enum ContainerRuntimeError: Swift.Error {
    store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions")),
    namespace: "com.example.app"
  ) { context in
-   Session(containerContext: context)
+   SessionUIContext(services: SessionServices(containerContext: context))
  }
  try await runtime.bootstrap()
- let session = try await runtime.create(.init(environment: .production))
+ let entry = try await runtime.create(.init(environment: .production))
  // Logout: retire the whole container and start a fresh one with the same configuration.
- let next = try await runtime.replace(session.containerContext.id)
+ let next = try await runtime.replace(entry.id)
  ```
  */
 @MainActor
@@ -243,8 +243,9 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     return .init(removalFailures: removalFailures, unreadable: unreadable, orphanFailures: orphanFailures)
   }
 
-  /// Creates a container and builds its instance. If building fails, the container is discarded.
-  public func create(_ configuration: Configuration) async throws -> Instance {
+  /// Creates a container, builds its instance, and returns its running entry.
+  /// If building fails, the container is discarded.
+  public func create(_ configuration: Configuration) async throws -> Entry {
     let location = try store.create()
     let createdAt = Date()
 
@@ -266,9 +267,8 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     let entry = Entry(id: location.id, configuration: configuration, createdAt: createdAt)
     entries.append(entry)
 
-    let instance: Instance
     do {
-      instance = try await start(entry)
+      _ = try await start(entry)
     } catch {
       entries.removeAll { $0 === entry }
       try? await discard(location.id)
@@ -282,7 +282,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       throw error
     }
 
-    return instance
+    return entry
   }
 
   /// Returns the container's instance, building it on first use. Concurrent callers share one build,
@@ -337,7 +337,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   ///
   /// The replacement starts only after the old container's work has drained. A deferred
   /// erasure of the old storage does not stop it.
-  public func replace(_ id: ContainerID) async throws -> Instance {
+  public func replace(_ id: ContainerID) async throws -> Entry {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
     }

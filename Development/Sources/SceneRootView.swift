@@ -94,7 +94,7 @@ private struct SessionView: View {
       case .idle, .starting:
         StatusForm(title: "Starting", detail: nil, showsProgress: true)
       case .running(let context):
-        SessionDetailView(runtime: runtime, context: context, selectedID: $selectedID)
+        SessionDetailView(runtime: runtime, entry: entry, context: context, selectedID: $selectedID)
       case .failed(let error):
         StatusForm(title: "Failed to start", detail: String(describing: error), showsProgress: false)
       case .retiring:
@@ -111,14 +111,15 @@ private struct SessionView: View {
 private struct SessionDetailView: View {
 
   let runtime: ContainerRuntime<SessionUIContext>
+  let entry: ContainerRuntime<SessionUIContext>.Entry
   @Bindable var context: SessionUIContext
   @Binding var selectedID: String?
 
   var body: some View {
     Form {
       Section("Container") {
-        LabeledContent("Environment", value: context.containerContext.configuration.environment.rawValue)
-        LabeledContent("ID", value: String(context.containerContext.id.rawValue.prefix(8)))
+        LabeledContent("Environment", value: entry.configuration.environment.rawValue)
+        LabeledContent("ID", value: String(entry.id.rawValue.prefix(8)))
       }
 
       Section("Authentication") {
@@ -151,16 +152,16 @@ private struct SessionDetailView: View {
       }
     }
     .formStyle(.grouped)
-    .navigationTitle(context.containerContext.configuration.environment.rawValue.capitalized)
+    .navigationTitle(entry.configuration.environment.rawValue.capitalized)
   }
 
   /// Logout ends the whole container and starts a fresh one in the same environment.
   private func logOut() {
-    let id = context.containerContext.id
+    let id = entry.id
     Task {
       let replacement = try await runtime.replace(id)
       if selectedID == id.rawValue {
-        selectedID = replacement.containerContext.id.rawValue
+        selectedID = replacement.id.rawValue
       }
     }
   }

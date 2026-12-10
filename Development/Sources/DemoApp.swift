@@ -29,7 +29,7 @@ final class AppUIContext {
       store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions", directoryHint: .isDirectory)),
       namespace: "app.fluidgroup.ContainerRuntimeDemo"
     ) { context in
-      SessionUIContext(containerContext: context)
+      SessionUIContext(services: SessionServices(containerContext: context))
     }
   }
 

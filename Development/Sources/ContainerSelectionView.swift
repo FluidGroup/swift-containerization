@@ -76,8 +76,8 @@ struct ContainerSelectionView: View {
       defer {
         isCreating = false
       }
-      let context = try await runtime.create(.init(environment: environment))
-      selectedID = context.containerContext.id.rawValue
+      let entry = try await runtime.create(.init(environment: environment))
+      selectedID = entry.id.rawValue
     }
   }
 

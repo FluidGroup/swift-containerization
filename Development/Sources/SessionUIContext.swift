@@ -9,7 +9,7 @@ enum DemoEnvironment: String, Codable, CaseIterable {
 
 /// The root of one session's context tree, and the instance the runtime builds per container.
 ///
-/// The container comes first: its context provides the storage, and the services are built from it.
+/// It knows only its services. The runtime's factory builds those from the container's context.
 /// Two sessions never see each other's data, even for the same account.
 @MainActor
 @Observable
@@ -25,7 +25,6 @@ final class SessionUIContext: ContainerInstance {
     case signedIn(account: String)
   }
 
-  let containerContext: ContainerContext<Configuration>
   private let services: SessionServices
 
   private(set) var authentication: Authentication
@@ -37,9 +36,7 @@ final class SessionUIContext: ContainerInstance {
     }
   }
 
-  init(containerContext: ContainerContext<Configuration>) {
-    let services = SessionServices(containerContext: containerContext)
-    self.containerContext = containerContext
+  init(services: SessionServices) {
     self.services = services
     self.count = services.count
     self.memo = services.memo
@@ -56,28 +53,19 @@ final class SessionUIContext: ContainerInstance {
     services.count = count
   }
 
-  /// If the session retires before sign-in finishes, the task is cancelled and its result is rejected.
   func signIn(as account: String) {
     guard case .signedOut = authentication else {
       return
     }
     authentication = .signingIn(account: account)
 
-    containerContext.task { [weak self, services] in
-      guard let account = try? await services.authenticate(as: account) else {
-        return
+    Task { [weak self, services] in
+      do {
+        try await services.signIn(as: account)
+        self?.authentication = .signedIn(account: account)
+      } catch {
+        self?.authentication = .signedOut
       }
-      self?.finishSignIn(as: account)
-    }
-  }
-
-  private func finishSignIn(as account: String) {
-    containerContext.ifActive {
-      guard case .signingIn(account) = authentication else {
-        return
-      }
-      authentication = .signedIn(account: account)
-      services.account = account
     }
   }
 
@@ -111,10 +99,27 @@ final class SessionServices {
     try? Data(memo.utf8).write(to: memoURL, options: .atomic)
   }
 
+  /// Signs in and stores the account.
+  ///
+  /// The container owns the work: if it retires first, the work is cancelled, nothing is stored,
+  /// and this throws `CancellationError`.
+  func signIn(as account: String) async throws {
+    let task = containerContext.task(key: "signIn", mode: .dropCurrent) { [self] in
+      try await authenticate()
+      guard containerContext.isActive else {
+        throw CancellationError()
+      }
+      self.account = account
+    }
+    guard let task else {
+      throw CancellationError()
+    }
+    try await task.value
+  }
+
   /// Simulates a slow server call.
-  func authenticate(as account: String) async throws -> String {
+  private func authenticate() async throws {
     try await Task.sleep(for: .seconds(2))
-    return account
   }
 
   private var memoURL: URL {
