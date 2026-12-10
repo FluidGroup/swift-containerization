@@ -55,8 +55,8 @@ let runtime = ContainerRuntime(
 try await runtime.bootstrap()  // at launch
 let session = try await runtime.create(.init(environment: .production))
 let same = try await runtime.instance(for: session.containerContext.id)  // from another scene
-let next = try await runtime.replace(session.containerContext.id)                  // logout
-try await runtime.retire(next.containerContext.id)                                  // remove for good
+let next = try await runtime.replace(session.containerContext.id)        // logout
+try await runtime.retire(next.containerContext.id)                       // remove for good
 ```
 
 The closure passed to `ContainerRuntime` builds every instance: for a new container, for one restored after a relaunch, and for a replacement. Capture what all containers share in it. `Entry.configuration` is readable before the instance is built. A stored container whose configuration no longer decodes stays on disk, and `bootstrap()` reports it as unreadable. A runtime holds one instance type; use another runtime, with its own namespace and directory, for another kind.
