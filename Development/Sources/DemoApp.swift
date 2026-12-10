@@ -19,7 +19,7 @@ struct DemoApp: App {
 @Observable
 final class AppUIContext {
 
-  let runtime: ContainerRuntime
+  let runtime: ContainerRuntime<SessionUIContext>
   private(set) var isReady = false
 
   @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
@@ -28,7 +28,9 @@ final class AppUIContext {
     self.runtime = .init(
       store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions", directoryHint: .isDirectory)),
       namespace: "app.fluidgroup.ContainerRuntimeDemo"
-    )
+    ) { context in
+      SessionUIContext(containerContext: context)
+    }
   }
 
   /// Every scene calls this; the first call does the work and the rest wait for it.

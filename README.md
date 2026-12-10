@@ -5,14 +5,14 @@ Run several copies of an app's body side by side, each with its own configuratio
 The `Containerization` module has two layers:
 
 - `PersistentContainerStore`: one private directory per `ContainerID`, with removal marked durably and finished at launch.
-- `ContainerRuntime`: builds an app-defined instance per container, shares it across scenes, owns its work, and erases its directory, preferences domain, and Keychain items on retirement. Store Keychain items as generic passwords whose service is `scope.resourceName`.
+- `ContainerRuntime`: builds an app-defined instance per container, shares it across scenes, owns its work, and erases its directory, preferences domain, and Keychain items on retirement. Store Keychain items as generic passwords whose service is `containerContext.resourceName`.
 
 ## Usage
 
 ```swift
 import Containerization
 
-/// The root of one session's context tree. The container comes first; services are built from its scope.
+/// The root of one session's context tree. The container comes first; services are built from its context.
 @MainActor
 @Observable
 final class SessionUIContext: ContainerInstance {
@@ -21,12 +21,12 @@ final class SessionUIContext: ContainerInstance {
     let environment: Environment
   }
 
-  let scope: ContainerScope<Configuration>
+  let containerContext: ContainerContext<Configuration>
   private let services: SessionServices
 
-  init(scope: ContainerScope<Configuration>) throws {
-    self.scope = scope
-    self.services = SessionServices(directory: scope.directory, defaults: scope.defaults)
+  init(containerContext: ContainerContext<Configuration>) {
+    self.containerContext = containerContext
+    self.services = SessionServices(directory: containerContext.directory, defaults: containerContext.defaults)
   }
 
   /// Runs before the session is shown. Throwing fails the start, and the runtime calls `shutdown()`.
@@ -35,9 +35,9 @@ final class SessionUIContext: ContainerInstance {
   }
 
   func signIn() {
-    scope.task { [weak self, services] in
+    containerContext.task { [weak self, services] in
       let account = try? await services.signIn()
-      await self?.scope.ifActive {
+      await self?.containerContext.ifActive {
         // Commit only if the session is still alive.
       }
     }
@@ -48,16 +48,18 @@ final class SessionUIContext: ContainerInstance {
 let runtime = ContainerRuntime(
   store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions")),
   namespace: "com.example.app"
-)
+) { context in
+  SessionUIContext(containerContext: context)
+}
 
 try await runtime.bootstrap()  // at launch
-let session = try await runtime.create(SessionUIContext.self, configuration: .init(environment: .production))
-let same = try await runtime.instance(SessionUIContext.self, for: session.scope.id)  // from another scene
-let next = try await runtime.replace(SessionUIContext.self, for: session.scope.id)   // logout
-try await runtime.retire(next.scope.id)                                              // remove for good
+let session = try await runtime.create(.init(environment: .production))
+let same = try await runtime.instance(for: session.containerContext.id)  // from another scene
+let next = try await runtime.replace(session.containerContext.id)                  // logout
+try await runtime.retire(next.containerContext.id)                                  // remove for good
 ```
 
-The runtime is not generic: `create`, `instance` and `replace` take the instance type, and a container opens as that type when its stored configuration decodes as the type's `Configuration`. `Entry.configuration(as:)` reads the configuration before the instance is built. Keep one instance type per runtime; use another runtime, with its own namespace and directory, for another kind.
+The closure passed to `ContainerRuntime` builds every instance: for a new container, for one restored after a relaunch, and for a replacement. Capture what all containers share in it. `Entry.configuration` is readable before the instance is built. A stored container whose configuration no longer decodes stays on disk, and `bootstrap()` reports it as unreadable. A runtime holds one instance type; use another runtime, with its own namespace and directory, for another kind.
 
 ## Demo
 

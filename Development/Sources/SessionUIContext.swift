@@ -9,7 +9,7 @@ enum DemoEnvironment: String, Codable, CaseIterable {
 
 /// The root of one session's context tree, and the instance the runtime builds per container.
 ///
-/// The container comes first: its scope provides the storage, and the services are built from it.
+/// The container comes first: its context provides the storage, and the services are built from it.
 /// Two sessions never see each other's data, even for the same account.
 @MainActor
 @Observable
@@ -25,7 +25,7 @@ final class SessionUIContext: ContainerInstance {
     case signedIn(account: String)
   }
 
-  let scope: ContainerScope<Configuration>
+  let containerContext: ContainerContext<Configuration>
   private let services: SessionServices
 
   private(set) var authentication: Authentication
@@ -37,9 +37,9 @@ final class SessionUIContext: ContainerInstance {
     }
   }
 
-  init(scope: ContainerScope<Configuration>) throws {
-    let services = SessionServices(scope: scope)
-    self.scope = scope
+  init(containerContext: ContainerContext<Configuration>) {
+    let services = SessionServices(containerContext: containerContext)
+    self.containerContext = containerContext
     self.services = services
     self.count = services.count
     self.memo = services.memo
@@ -63,7 +63,7 @@ final class SessionUIContext: ContainerInstance {
     }
     authentication = .signingIn(account: account)
 
-    scope.task { [weak self, services] in
+    containerContext.task { [weak self, services] in
       guard let account = try? await services.authenticate(as: account) else {
         return
       }
@@ -72,7 +72,7 @@ final class SessionUIContext: ContainerInstance {
   }
 
   private func finishSignIn(as account: String) {
-    scope.ifActive {
+    containerContext.ifActive {
       guard case .signingIn(account) = authentication else {
         return
       }
@@ -83,24 +83,24 @@ final class SessionUIContext: ContainerInstance {
 
 }
 
-/// Stores and operations of one session, built from its container's scope.
+/// Stores and operations of one session, built from its container's context.
 @MainActor
 final class SessionServices {
 
-  private let scope: ContainerScope<SessionUIContext.Configuration>
+  private let containerContext: ContainerContext<SessionUIContext.Configuration>
 
-  init(scope: ContainerScope<SessionUIContext.Configuration>) {
-    self.scope = scope
+  init(containerContext: ContainerContext<SessionUIContext.Configuration>) {
+    self.containerContext = containerContext
   }
 
   var count: Int {
-    get { scope.defaults.integer(forKey: "count") }
-    set { scope.defaults.set(newValue, forKey: "count") }
+    get { containerContext.defaults.integer(forKey: "count") }
+    set { containerContext.defaults.set(newValue, forKey: "count") }
   }
 
   var account: String? {
-    get { scope.defaults.string(forKey: "account") }
-    set { scope.defaults.set(newValue, forKey: "account") }
+    get { containerContext.defaults.string(forKey: "account") }
+    set { containerContext.defaults.set(newValue, forKey: "account") }
   }
 
   var memo: String {
@@ -118,7 +118,7 @@ final class SessionServices {
   }
 
   private var memoURL: URL {
-    scope.directory.appending(path: "memo.txt")
+    containerContext.directory.appending(path: "memo.txt")
   }
 
 }

@@ -10,7 +10,7 @@ struct SceneRootView: View {
   let appContext: AppUIContext
   @Binding var selectedID: String?
 
-  private var selectedEntry: ContainerRuntime.Entry? {
+  private var selectedEntry: ContainerRuntime<SessionUIContext>.Entry? {
     guard let selectedID, let id = try? ContainerID(selectedID) else {
       return nil
     }
@@ -43,7 +43,7 @@ struct SceneRootView: View {
 /// Switches the window to another container, ends the shown one, or returns to the picker.
 private struct ContainersMenu: View {
 
-  let runtime: ContainerRuntime
+  let runtime: ContainerRuntime<SessionUIContext>
   @Binding var selectedID: String?
 
   var body: some View {
@@ -75,9 +75,8 @@ private struct ContainersMenu: View {
     }
   }
 
-  private func label(for entry: ContainerRuntime.Entry) -> String {
-    let configuration = try? entry.configuration(as: SessionUIContext.Configuration.self)
-    let environment = configuration?.environment.rawValue.capitalized ?? "Unknown"
+  private func label(for entry: ContainerRuntime<SessionUIContext>.Entry) -> String {
+    let environment = entry.configuration.environment.rawValue.capitalized
     return "\(environment) · \(entry.id.rawValue.prefix(8))"
   }
 
@@ -85,8 +84,8 @@ private struct ContainersMenu: View {
 
 private struct SessionView: View {
 
-  let runtime: ContainerRuntime
-  let entry: ContainerRuntime.Entry
+  let runtime: ContainerRuntime<SessionUIContext>
+  let entry: ContainerRuntime<SessionUIContext>.Entry
   @Binding var selectedID: String?
 
   var body: some View {
@@ -94,10 +93,8 @@ private struct SessionView: View {
       switch entry.phase {
       case .idle, .starting:
         StatusForm(title: "Starting", detail: nil, showsProgress: true)
-      case .running(let instance):
-        if let context = instance as? SessionUIContext {
-          SessionDetailView(runtime: runtime, context: context, selectedID: $selectedID)
-        }
+      case .running(let context):
+        SessionDetailView(runtime: runtime, context: context, selectedID: $selectedID)
       case .failed(let error):
         StatusForm(title: "Failed to start", detail: String(describing: error), showsProgress: false)
       case .retiring:
@@ -105,7 +102,7 @@ private struct SessionView: View {
       }
     }
     .task {
-      _ = try? await runtime.instance(SessionUIContext.self, for: entry.id)
+      _ = try? await runtime.instance(for: entry.id)
     }
   }
 
@@ -113,15 +110,15 @@ private struct SessionView: View {
 
 private struct SessionDetailView: View {
 
-  let runtime: ContainerRuntime
+  let runtime: ContainerRuntime<SessionUIContext>
   @Bindable var context: SessionUIContext
   @Binding var selectedID: String?
 
   var body: some View {
     Form {
       Section("Container") {
-        LabeledContent("Environment", value: context.scope.configuration.environment.rawValue)
-        LabeledContent("ID", value: String(context.scope.id.rawValue.prefix(8)))
+        LabeledContent("Environment", value: context.containerContext.configuration.environment.rawValue)
+        LabeledContent("ID", value: String(context.containerContext.id.rawValue.prefix(8)))
       }
 
       Section("Authentication") {
@@ -154,16 +151,16 @@ private struct SessionDetailView: View {
       }
     }
     .formStyle(.grouped)
-    .navigationTitle(context.scope.configuration.environment.rawValue.capitalized)
+    .navigationTitle(context.containerContext.configuration.environment.rawValue.capitalized)
   }
 
   /// Logout ends the whole container and starts a fresh one in the same environment.
   private func logOut() {
-    let id = context.scope.id
+    let id = context.containerContext.id
     Task {
-      let replacement = try await runtime.replace(SessionUIContext.self, for: id)
+      let replacement = try await runtime.replace(id)
       if selectedID == id.rawValue {
-        selectedID = replacement.scope.id.rawValue
+        selectedID = replacement.containerContext.id.rawValue
       }
     }
   }

@@ -1,12 +1,12 @@
 import Foundation
 
-/// What the runtime hands to one container's instance: its identity, configuration, storage, and work admission.
+/// What one container's instance runs on: its identity, configuration, storage, and work admission.
 ///
-/// The scope stays fixed for the container's whole life. Once the runtime starts retiring the
+/// The context stays fixed for the container's whole life. Once the runtime starts retiring the
 /// container, `isActive` turns false, `task(priority:operation:)` admits nothing, and
 /// `ifActive(_:)` rejects late results.
 @MainActor
-public final class ContainerScope<Configuration: Sendable> {
+public final class ContainerContext<Configuration: Sendable> {
 
   /// The container's identity.
   public let id: ContainerID
@@ -87,12 +87,3 @@ public final class ContainerScope<Configuration: Sendable> {
   }
 
 }
-
-/// What the runtime needs from a scope without knowing its configuration type.
-@MainActor
-protocol ContainerScopeLifecycle: AnyObject {
-  func close()
-  func drain() async
-}
-
-extension ContainerScope: ContainerScopeLifecycle {}

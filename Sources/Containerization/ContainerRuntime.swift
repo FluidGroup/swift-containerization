@@ -6,26 +6,22 @@ import Observation
 /// The runtime builds it for a new container, or again after a relaunch for a retained one.
 /// One instance exists per container in the process, shared by every scene that shows it.
 ///
-/// Its life has three steps, each called once: `init(scope:)`, `start()`, then `shutdown()`.
+/// Its life has three steps, each once: the runtime's factory builds it, then `start()` and `shutdown()` are called.
 @MainActor
 public protocol ContainerInstance: AnyObject, Sendable {
 
   associatedtype Configuration: Codable & Sendable
 
-  /// Builds the object graph from the scope, such as services and stores. Keep it free of waiting;
-  /// work that awaits belongs in `start()`.
-  init(scope: ContainerScope<Configuration>) throws
-
   /// Begins the instance's work, such as restoring a signed-in account. The instance becomes
   /// `running` only after it returns.
   ///
-  /// Throwing fails the start: the runtime calls `shutdown()`, then drains the scope. A new
-  /// container is discarded; a restored one stays, and the next `instance(_:for:)` builds again.
+  /// Throwing fails the start: the runtime calls `shutdown()`, then drains the context. A new
+  /// container is discarded; a restored one stays, and the next `instance(for:)` builds again.
   func start() async throws
 
   /// Saves and stops the app's own work before the runtime erases the container, or after `start()` failed.
   ///
-  /// The scope already admits no new tasks; the runtime cancels and awaits its tasks afterwards.
+  /// The context already admits no new tasks; the runtime cancels and awaits its tasks afterwards.
   func shutdown() async
 
 }
@@ -43,8 +39,6 @@ extension ContainerInstance {
 public enum ContainerRuntimeError: Swift.Error {
   case notFound(ContainerID)
   case retiring(ContainerID)
-  /// The container's instance is already running as another type.
-  case instanceTypeMismatch(ContainerID)
   /// The container is retired and isolated, but its storage could not be erased yet.
   /// It stays marked, and the next `bootstrap()` retries it.
   case removalDeferred(ContainerID, any Swift.Error)
@@ -55,23 +49,29 @@ public enum ContainerRuntimeError: Swift.Error {
 
  A container is the unit that runs one copy of the app's body with its own configuration and
  storage, such as one login session. Several can run at once, for different environments, accounts,
- or scenes. A container opens as any `ContainerInstance` type whose configuration decodes from the
- stored one; one runtime normally holds one type.
+ or scenes.
+
+ The factory passed to the initializer builds every instance: for a new container, for one restored
+ after a relaunch, and for a replacement. Capture what all containers share in it.
 
  ```swift
  let runtime = ContainerRuntime(
    store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions")),
    namespace: "com.example.app"
- )
+ ) { context in
+   Session(containerContext: context)
+ }
  try await runtime.bootstrap()
- let session = try await runtime.create(Session.self, configuration: .init(environment: .production))
+ let session = try await runtime.create(.init(environment: .production))
  // Logout: retire the whole container and start a fresh one with the same configuration.
- let next = try await runtime.replace(Session.self, for: session.scope.id)
+ let next = try await runtime.replace(session.containerContext.id)
  ```
  */
 @MainActor
 @Observable
-public final class ContainerRuntime {
+public final class ContainerRuntime<Instance: ContainerInstance> {
+
+  public typealias Configuration = Instance.Configuration
 
   /// One retained container and the state of its instance.
   @MainActor
@@ -81,56 +81,50 @@ public final class ContainerRuntime {
     public enum Phase {
       case idle
       case starting
-      case running(any ContainerInstance)
+      case running(Instance)
       case failed(any Swift.Error)
       case retiring
     }
 
-    /// The container's identity, shared with its directory and its `ContainerScope`.
+    /// The container's identity, shared with its directory and its `ContainerContext`.
     public let id: ContainerID
+    /// The configuration the container was created with. It is readable before the instance is built.
+    public let configuration: Configuration
     /// When the container was created. `entries` is sorted by it.
     public let createdAt: Date
     /// Where the instance is in its life. Observe it to show a container's state.
     public fileprivate(set) var phase: Phase = .idle
 
-    /// The configuration as written in `container.json`. It stays encoded because the runtime
-    /// learns the configuration's type only when someone asks for the instance or calls `configuration(as:)`.
-    @ObservationIgnored fileprivate let encodedConfiguration: Data
-    /// The scope handed to the instance being built or running, kept so retirement can close and drain it.
+    /// The context handed to the instance being built or running, kept so retirement can close and drain it.
     /// `nil` before the first build and after a failed one.
-    @ObservationIgnored fileprivate var scope: (any ContainerScopeLifecycle)?
+    @ObservationIgnored fileprivate var context: ContainerContext<Configuration>?
     /// The build or the retirement in flight, or `nil` when neither runs. Never both, because retirement takes over a build.
     @ObservationIgnored fileprivate var work: Work?
 
     fileprivate init(
       id: ContainerID,
-      encodedConfiguration: Data,
+      configuration: Configuration,
       createdAt: Date
     ) {
       self.id = id
-      self.encodedConfiguration = encodedConfiguration
+      self.configuration = configuration
       self.createdAt = createdAt
     }
 
-    /// The running instance, if it is of type `type`.
-    public func instance<Instance: ContainerInstance>(as type: Instance.Type) -> Instance? {
+    /// The instance while it is running.
+    public var instance: Instance? {
       guard case .running(let instance) = phase else {
         return nil
       }
-      return instance as? Instance
-    }
-
-    /// Decodes the stored configuration. It throws when the container was created with another configuration type.
-    public func configuration<Configuration: Decodable>(as type: Configuration.Type) throws -> Configuration {
-      try JSONDecoder().decode(Configuration.self, from: encodedConfiguration)
+      return instance
     }
 
   }
 
   /// What an entry is doing in the background.
   fileprivate enum Work {
-    /// Concurrent `instance(_:for:)` calls await this one task instead of building twice.
-    case starting(Task<any ContainerInstance, any Swift.Error>)
+    /// Concurrent `instance(for:)` calls await this one task instead of building twice.
+    case starting(Task<Instance, any Swift.Error>)
     /// Concurrent `retire(_:)` calls join this task. It also keeps the entry alive until retirement finishes.
     case retiring(Task<Void, any Swift.Error>)
   }
@@ -147,9 +141,8 @@ public final class ContainerRuntime {
   private struct Metadata: Codable {
     /// When the container was created.
     let createdAt: Date
-    /// The instance type the container was created for, as `String(reflecting:)` names it.
-    /// The configuration, JSON-encoded by its own type.
-    let configuration: Data
+    /// The configuration the container was created with.
+    let configuration: Configuration
   }
 
   /// Retained containers in creation order.
@@ -159,34 +152,48 @@ public final class ContainerRuntime {
   @ObservationIgnored private let store: PersistentContainerStore
   /// The prefix of every resource name, so this runtime's preferences domains and Keychain items never collide with others.
   @ObservationIgnored private let namespace: String
+  /// Builds the instance of a container from its context. It runs once per build.
+  @ObservationIgnored private let makeInstance: @MainActor (ContainerContext<Configuration>) throws -> Instance
   /// Storage outside the directories that retirement and bootstrap erase: preferences domains and Keychain items.
   /// Tests substitute a recording resource.
   @ObservationIgnored private let resources: [any ContainerResource]
 
+  /// Creates a runtime whose containers are built by `makeInstance`.
+  ///
   /// On retirement the runtime erases the container's directory, its preferences domain
-  /// (`scope.defaults`), and its generic-password Keychain items, the ones whose service is
-  /// `scope.resourceName`. At bootstrap it also erases such domains and items left without a container.
+  /// (`ContainerContext.defaults`), and its generic-password Keychain items, the ones whose service is
+  /// `ContainerContext.resourceName`. At bootstrap it also erases such domains and items left without a container.
   ///
   /// - `namespace` prefixes every resource name. It must not contain `+`.
   /// - `keychainAccessGroup` limits Keychain erasure to one access group; `nil` uses the app's default.
-  public convenience init(store: PersistentContainerStore, namespace: String, keychainAccessGroup: String? = nil) {
+  /// - `makeInstance` builds the object graph, such as services and stores, without waiting.
+  ///   Work that awaits belongs in `ContainerInstance.start()`.
+  public convenience init(
+    store: PersistentContainerStore,
+    namespace: String,
+    keychainAccessGroup: String? = nil,
+    makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
+  ) {
     self.init(
       store: store,
       namespace: namespace,
-      resources: [UserDefaultsResource(), KeychainResource(accessGroup: keychainAccessGroup)]
+      resources: [UserDefaultsResource(), KeychainResource(accessGroup: keychainAccessGroup)],
+      makeInstance: makeInstance
     )
   }
 
   init(
     store: PersistentContainerStore,
     namespace: String,
-    resources: [any ContainerResource]
+    resources: [any ContainerResource],
+    makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
   ) {
     precondition(!namespace.isEmpty && !namespace.contains("+"), "A namespace must be non-empty and must not contain '+'.")
 
     self.store = store
     self.namespace = namespace
     self.resources = resources
+    self.makeInstance = makeInstance
   }
 
   public func entry(for id: ContainerID) -> Entry? {
@@ -223,7 +230,7 @@ public final class ContainerRuntime {
         let data = try Data(contentsOf: metadataURL(for: id))
         let metadata = try JSONDecoder().decode(Metadata.self, from: data)
         loaded.append(
-          .init(id: id, encodedConfiguration: metadata.configuration, createdAt: metadata.createdAt)
+          .init(id: id, configuration: metadata.configuration, createdAt: metadata.createdAt)
         )
       } catch {
         unreadable[id] = error
@@ -237,11 +244,7 @@ public final class ContainerRuntime {
   }
 
   /// Creates a container and builds its instance. If building fails, the container is discarded.
-  public func create<Instance: ContainerInstance>(
-    _ type: Instance.Type,
-    configuration: Instance.Configuration
-  ) async throws -> Instance {
-    let encodedConfiguration = try JSONEncoder().encode(configuration)
+  public func create(_ configuration: Configuration) async throws -> Instance {
     let location = try store.create()
     let createdAt = Date()
 
@@ -253,19 +256,19 @@ public final class ContainerRuntime {
       )
       try Data().write(to: preparingMarker(for: location.id))
       try JSONEncoder()
-        .encode(Metadata(createdAt: createdAt, configuration: encodedConfiguration))
+        .encode(Metadata(createdAt: createdAt, configuration: configuration))
         .write(to: metadataURL(for: location.id), options: .atomic)
     } catch {
       try? await discard(location.id)
       throw error
     }
 
-    let entry = Entry(id: location.id, encodedConfiguration: encodedConfiguration, createdAt: createdAt)
+    let entry = Entry(id: location.id, configuration: configuration, createdAt: createdAt)
     entries.append(entry)
 
     let instance: Instance
     do {
-      instance = try await start(entry, as: type)
+      instance = try await start(entry)
     } catch {
       entries.removeAll { $0 === entry }
       try? await discard(location.id)
@@ -284,21 +287,18 @@ public final class ContainerRuntime {
 
   /// Returns the container's instance, building it on first use. Concurrent callers share one build,
   /// and a failed build is retried by the next call.
-  public func instance<Instance: ContainerInstance>(
-    _ type: Instance.Type,
-    for id: ContainerID
-  ) async throws -> Instance {
+  public func instance(for id: ContainerID) async throws -> Instance {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
     }
-    return try await start(entry, as: type)
+    return try await start(entry)
   }
 
   /**
    Ends a container for good and erases its storage.
 
    1. Marks it for removal, so it is never restored, even after a crash.
-   2. Closes admission, calls `shutdown()`, then cancels and awaits the scope's tasks.
+   2. Closes admission, calls `shutdown()`, then cancels and awaits the context's tasks.
    3. Removes it from `entries`, erases its resources, and deletes its directory.
 
    Concurrent calls join one retirement. Retiring an unknown container does nothing.
@@ -309,7 +309,7 @@ public final class ContainerRuntime {
       return
     }
 
-    let build: Task<any ContainerInstance, any Swift.Error>?
+    let build: Task<Instance, any Swift.Error>?
     switch entry.work {
     case .retiring(let task):
       return try await task.value
@@ -322,12 +322,12 @@ public final class ContainerRuntime {
     try store.markAsRemoval(entry.id)
 
     let previous = entry.phase
-    let scope = entry.scope
+    let context = entry.context
     entry.phase = .retiring
-    scope?.close()
+    context?.close()
 
     let task = Task {
-      try await performRetirement(of: entry, previous: previous, build: build, scope: scope)
+      try await performRetirement(of: entry, previous: previous, build: build, context: context)
     }
     entry.work = .retiring(task)
     try await task.value
@@ -337,47 +337,43 @@ public final class ContainerRuntime {
   ///
   /// The replacement starts only after the old container's work has drained. A deferred
   /// erasure of the old storage does not stop it.
-  public func replace<Instance: ContainerInstance>(
-    _ type: Instance.Type,
-    for id: ContainerID
-  ) async throws -> Instance {
+  public func replace(_ id: ContainerID) async throws -> Instance {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
     }
-    let configuration = try entry.configuration(as: Instance.Configuration.self)
 
     do {
       try await retire(id)
     } catch ContainerRuntimeError.removalDeferred {
     }
 
-    return try await create(type, configuration: configuration)
+    return try await create(entry.configuration)
   }
 
-  private func start<Instance: ContainerInstance>(_ entry: Entry, as type: Instance.Type) async throws -> Instance {
+  private func start(_ entry: Entry) async throws -> Instance {
     switch entry.phase {
     case .running(let instance):
-      return try cast(instance, of: entry, to: type)
+      return instance
     case .retiring:
       throw ContainerRuntimeError.retiring(entry.id)
     case .idle, .starting, .failed:
       break
     }
 
-    let task: Task<any ContainerInstance, any Swift.Error>
+    let task: Task<Instance, any Swift.Error>
     if case .starting(let build) = entry.work {
       task = build
     } else {
-      let scope = ContainerScope(
+      let context = ContainerContext(
         id: entry.id,
-        configuration: try entry.configuration(as: Instance.Configuration.self),
+        configuration: entry.configuration,
         directory: dataDirectory(for: entry.id),
         resourceName: resourceName(for: entry.id)
       )
-      entry.scope = scope
+      entry.context = context
       entry.phase = .starting
       task = Task {
-        let instance = try Instance(scope: scope)
+        let instance = try makeInstance(context)
         do {
           try await instance.start()
         } catch {
@@ -389,17 +385,17 @@ public final class ContainerRuntime {
       entry.work = .starting(task)
     }
 
-    let instance: any ContainerInstance
+    let instance: Instance
     do {
       instance = try await task.value
     } catch {
       if isCurrentBuild(task, of: entry) {
         entry.work = nil
         entry.phase = .failed(error)
-        let scope = entry.scope
-        entry.scope = nil
-        scope?.close()
-        await scope?.drain()
+        let context = entry.context
+        entry.context = nil
+        context?.close()
+        await context?.drain()
       }
       throw error
     }
@@ -412,22 +408,11 @@ public final class ContainerRuntime {
     guard case .running = entry.phase else {
       throw ContainerRuntimeError.retiring(entry.id)
     }
-    return try cast(instance, of: entry, to: type)
-  }
-
-  private func cast<Instance: ContainerInstance>(
-    _ instance: any ContainerInstance,
-    of entry: Entry,
-    to type: Instance.Type
-  ) throws -> Instance {
-    guard let instance = instance as? Instance else {
-      throw ContainerRuntimeError.instanceTypeMismatch(entry.id)
-    }
     return instance
   }
 
   /// A build is current while retirement has not taken it over.
-  private func isCurrentBuild(_ task: Task<any ContainerInstance, any Swift.Error>, of entry: Entry) -> Bool {
+  private func isCurrentBuild(_ task: Task<Instance, any Swift.Error>, of entry: Entry) -> Bool {
     guard case .starting(let current) = entry.work else {
       return false
     }
@@ -438,10 +423,10 @@ public final class ContainerRuntime {
   private func performRetirement(
     of entry: Entry,
     previous: Entry.Phase,
-    build: Task<any ContainerInstance, any Swift.Error>?,
-    scope: (any ContainerScopeLifecycle)?
+    build: Task<Instance, any Swift.Error>?,
+    context: ContainerContext<Configuration>?
   ) async throws {
-    let instance: (any ContainerInstance)? =
+    let instance: Instance? =
       switch previous {
       case .running(let instance):
         instance
@@ -452,7 +437,7 @@ public final class ContainerRuntime {
       }
 
     await instance?.shutdown()
-    await scope?.drain()
+    await context?.drain()
     entries.removeAll { $0 === entry }
 
     do {

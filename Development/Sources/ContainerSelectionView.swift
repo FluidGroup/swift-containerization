@@ -4,7 +4,7 @@ import SwiftUI
 /// Lists retained containers to open or end, and creates a new one for a chosen environment.
 struct ContainerSelectionView: View {
 
-  let runtime: ContainerRuntime
+  let runtime: ContainerRuntime<SessionUIContext>
   @Binding var selectedID: String?
 
   @State private var environment: DemoEnvironment = .production
@@ -76,8 +76,8 @@ struct ContainerSelectionView: View {
       defer {
         isCreating = false
       }
-      let context = try await runtime.create(SessionUIContext.self, configuration: .init(environment: environment))
-      selectedID = context.scope.id.rawValue
+      let context = try await runtime.create(.init(environment: environment))
+      selectedID = context.containerContext.id.rawValue
     }
   }
 
@@ -85,12 +85,12 @@ struct ContainerSelectionView: View {
 
 private struct SessionRow: View {
 
-  let entry: ContainerRuntime.Entry
+  let entry: ContainerRuntime<SessionUIContext>.Entry
 
   var body: some View {
     HStack {
       VStack(alignment: .leading) {
-        Text(environment)
+        Text(entry.configuration.environment.rawValue.capitalized)
         Text(String(entry.id.rawValue.prefix(8)))
           .font(.caption.monospaced())
           .foregroundStyle(.secondary)
@@ -102,19 +102,14 @@ private struct SessionRow: View {
     }
   }
 
-  private var environment: String {
-    let configuration = try? entry.configuration(as: SessionUIContext.Configuration.self)
-    return configuration?.environment.rawValue.capitalized ?? "Unknown"
-  }
-
   private var status: String {
     switch entry.phase {
     case .idle:
       "Not started"
     case .starting:
       "Starting"
-    case .running:
-      switch entry.instance(as: SessionUIContext.self)?.authentication ?? .signedOut {
+    case .running(let context):
+      switch context.authentication {
       case .signedOut:
         "Signed out"
       case .signingIn:
