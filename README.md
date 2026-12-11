@@ -55,7 +55,7 @@ final class SessionServices {
 }
 
 let runtime = ContainerRuntime(
-  rootDirectory: .applicationSupportDirectory.appending(path: "Sessions"),
+  rootDirectory: .applicationSupport("Sessions"),
   namespace: "com.example.app"
 ) { context in
   SessionUIContext(services: SessionServices(containerContext: context))

@@ -56,7 +56,7 @@ public enum ContainerRuntimeError: Swift.Error {
 
  ```swift
  let runtime = ContainerRuntime(
-   rootDirectory: .applicationSupportDirectory.appending(path: "Sessions"),
+   rootDirectory: .applicationSupport("Sessions"),
    namespace: "com.example.app"
  ) { context in
    SessionUIContext(services: SessionServices(containerContext: context))
@@ -171,7 +171,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   /// - `makeInstance` builds the object graph, such as services and stores, without waiting.
   ///   Work that awaits belongs in `ContainerInstance.start()`.
   public convenience init(
-    rootDirectory: URL,
+    rootDirectory: ContainerRootDirectory,
     namespace: String,
     keychainAccessGroup: String? = nil,
     makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
@@ -185,14 +185,14 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   }
 
   init(
-    rootDirectory: URL,
+    rootDirectory: ContainerRootDirectory,
     namespace: String,
     resources: [any ContainerResource],
     makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
   ) {
     precondition(!namespace.isEmpty && !namespace.contains("+"), "A namespace must be non-empty and must not contain '+'.")
 
-    self.store = .init(rootDirectory: rootDirectory)
+    self.store = .init(rootDirectory: rootDirectory.url)
     self.namespace = namespace
     self.resources = resources
     self.makeInstance = makeInstance
