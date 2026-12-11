@@ -19,7 +19,7 @@ public protocol ContainerInstance: AnyObject, Sendable {
   /// container is discarded; a restored one stays, and the next `instance(for:)` builds again.
   func start() async throws
 
-  /// Saves and stops the app's own work before the runtime erases the container, or after `start()` failed.
+  /// Saves and stops the app's own work when the runtime retires the container, or after `start()` failed.
   ///
   /// The context already admits no new tasks; the runtime cancels and awaits its tasks afterwards.
   func shutdown() async
@@ -39,9 +39,6 @@ extension ContainerInstance {
 public enum ContainerRuntimeError: Swift.Error {
   case notFound(ContainerID)
   case retiring(ContainerID)
-  /// The container is retired and isolated, but its storage could not be erased yet.
-  /// It stays marked, and the next `bootstrap()` retries it.
-  case removalDeferred(ContainerID, any Swift.Error)
 }
 
 /**
@@ -126,11 +123,11 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     /// Concurrent `instance(for:)` calls await this one task instead of building twice.
     case starting(Task<Instance, any Swift.Error>)
     /// Concurrent `retire(_:)` calls join this task. It also keeps the entry alive until retirement finishes.
-    case retiring(Task<Void, any Swift.Error>)
+    case retiring(Task<Void, Never>)
   }
 
   public struct BootstrapReport {
-    /// Retired containers whose storage could not be erased; they stay marked for the next bootstrap.
+    /// Retired containers whose storage could not be erased; they stay marked for the next launch.
     public let removalFailures: [ContainerID: any Swift.Error]
     /// Containers kept on disk whose configuration could not be read. They are not restored.
     public let unreadable: [ContainerID: any Swift.Error]
@@ -154,15 +151,18 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   @ObservationIgnored private let namespace: String
   /// Builds the instance of a container from its context. It runs once per build.
   @ObservationIgnored private let makeInstance: @MainActor (ContainerContext<Configuration>) throws -> Instance
-  /// Storage outside the directories that retirement and bootstrap erase: preferences domains and Keychain items.
+  /// Storage outside the directories that bootstrap erases: preferences domains and Keychain items.
   /// Tests substitute a recording resource.
   @ObservationIgnored private let resources: [any ContainerResource]
+  /// Containers this runtime has created or restored, including retired ones. Bootstrap never erases them,
+  /// because the app may still hold objects that use their storage.
+  @ObservationIgnored private var usedIDs: Set<ContainerID> = []
 
   /// Creates a runtime whose containers are built by `makeInstance`.
   ///
-  /// On retirement the runtime erases the container's directory, its preferences domain
+  /// At the launch after a container's retirement, `bootstrap()` erases its directory, its preferences domain
   /// (`ContainerContext.defaults`), and its generic-password Keychain items, the ones whose service is
-  /// `ContainerContext.resourceName`. At bootstrap it also erases such domains and items left without a container.
+  /// `ContainerContext.resourceName`. It also erases such domains and items left without a container.
   ///
   /// - `rootDirectory` holds one private directory per container. It is created when the first container is,
   ///   and each runtime needs its own.
@@ -202,20 +202,22 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     entries.first { $0.id == id }
   }
 
-  /// Recovers storage left by an earlier process and loads the retained containers. Call it once at launch.
+  /// Cleans up after earlier launches and loads the retained containers. Call it once at launch.
   ///
-  /// It discards containers whose creation never finished, erases retired ones and their
-  /// resources, and erases orphaned resources. Instances are built later, on demand.
+  /// This is the only place that erases storage: of retired containers, of containers whose creation
+  /// never finished, and orphaned resources. Containers used in this launch wait for the next one.
+  /// Instances are built later, on demand.
   @discardableResult
   public func bootstrap() async throws -> BootstrapReport {
-    for id in try store.list() where FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
+    for id in try store.list()
+    where !usedIDs.contains(id) && FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
       try store.markAsRemoval(id)
     }
 
-    let removalFailures = try await store.removeMarkedContainers(beforeRemoving: eraser())
+    let removalFailures = try await store.removeMarkedContainers(except: usedIDs, beforeRemoving: eraser())
 
     let live = try store.list()
-    let keeping = Set(live).union(removalFailures.keys)
+    let keeping = Set(live).union(removalFailures.keys).union(usedIDs)
     var orphanFailures: [any Swift.Error] = []
     for resource in resources {
       do {
@@ -227,7 +229,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
 
     var unreadable: [ContainerID: any Swift.Error] = [:]
     var loaded: [Entry] = []
-    for id in live {
+    for id in live where !usedIDs.contains(id) {
       do {
         let data = try Data(contentsOf: metadataURL(for: id))
         let metadata = try JSONDecoder().decode(Metadata.self, from: data)
@@ -239,16 +241,17 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       }
     }
 
-    let known = Set(entries.map(\.id))
-    entries += loaded.filter { !known.contains($0.id) }.sorted { $0.createdAt < $1.createdAt }
+    usedIDs.formUnion(loaded.map(\.id))
+    entries += loaded.sorted { $0.createdAt < $1.createdAt }
 
     return .init(removalFailures: removalFailures, unreadable: unreadable, orphanFailures: orphanFailures)
   }
 
   /// Creates a container, builds its instance, and returns its running entry.
-  /// If building fails, the container is discarded.
+  /// If building fails, the container is marked for removal.
   public func create(_ configuration: Configuration) async throws -> Entry {
     let location = try store.create()
+    usedIDs.insert(location.id)
     let createdAt = Date()
 
     do {
@@ -262,7 +265,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
         .encode(Metadata(createdAt: createdAt, configuration: configuration))
         .write(to: metadataURL(for: location.id), options: .atomic)
     } catch {
-      try? await discard(location.id)
+      try? store.markAsRemoval(location.id)
       throw error
     }
 
@@ -273,7 +276,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       _ = try await start(entry)
     } catch {
       entries.removeAll { $0 === entry }
-      try? await discard(location.id)
+      try? store.markAsRemoval(location.id)
       throw error
     }
 
@@ -297,14 +300,17 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   }
 
   /**
-   Ends a container for good and erases its storage.
+   Ends a container for good. Its storage is erased by `bootstrap()` at the next launch.
 
    1. Marks it for removal, so it is never restored, even after a crash.
    2. Closes admission, calls `shutdown()`, then cancels and awaits the context's tasks.
-   3. Removes it from `entries`, erases its resources, and deletes its directory.
+   3. Removes it from `entries`.
+
+   Until that launch the storage stays on the device, including credentials in the Keychain. Erase in
+   `shutdown()` whatever must not wait.
 
    Concurrent calls join one retirement. Retiring an unknown container does nothing.
-   Throws `ContainerRuntimeError.removalDeferred` when only the last step failed.
+   Throws only when the container could not be marked, in which case it keeps running.
    */
   public func retire(_ id: ContainerID) async throws {
     guard let entry = entry(for: id) else {
@@ -314,7 +320,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     let build: Task<Instance, any Swift.Error>?
     switch entry.work {
     case .retiring(let task):
-      return try await task.value
+      return await task.value
     case .starting(let task):
       build = task
     case nil:
@@ -329,26 +335,21 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     context?.close()
 
     let task = Task {
-      try await performRetirement(of: entry, previous: previous, build: build, context: context)
+      await performRetirement(of: entry, previous: previous, build: build, context: context)
     }
     entry.work = .retiring(task)
-    try await task.value
+    await task.value
   }
 
   /// Retires the container and creates a fresh one with the same configuration, as for logout.
   ///
-  /// The replacement starts only after the old container's work has drained. A deferred
-  /// erasure of the old storage does not stop it.
+  /// The replacement starts only after the old container's work has drained.
   public func replace(_ id: ContainerID) async throws -> Entry {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
     }
 
-    do {
-      try await retire(id)
-    } catch ContainerRuntimeError.removalDeferred {
-    }
-
+    try await retire(id)
     return try await create(entry.configuration)
   }
 
@@ -427,7 +428,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     previous: Entry.Phase,
     build: Task<Instance, any Swift.Error>?,
     context: ContainerContext<Configuration>?
-  ) async throws {
+  ) async {
     let instance: Instance? =
       switch previous {
       case .running(let instance):
@@ -441,17 +442,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     await instance?.shutdown()
     await context?.drain()
     entries.removeAll { $0 === entry }
-
-    do {
-      try await store.removeMarkedContainer(entry.id, beforeRemoving: eraser())
-    } catch {
-      throw ContainerRuntimeError.removalDeferred(entry.id, error)
-    }
-  }
-
-  private func discard(_ id: ContainerID) async throws {
-    try store.markAsRemoval(id)
-    try await store.removeMarkedContainer(id, beforeRemoving: eraser())
   }
 
   /// Erases what a container stored outside its directory.

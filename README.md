@@ -2,7 +2,7 @@
 
 Run several copies of an app's body side by side, each with its own configuration and storage, and end any of them cleanly. Logging out replaces the whole container, so the next login starts from nothing the previous one left behind.
 
-`ContainerRuntime` gives each container a private directory, builds an app-defined instance for it, shares that instance across scenes, and owns its work. On retirement it erases the directory, preferences domain, and Keychain items; an erasure that was interrupted is finished at launch. Store Keychain items as generic passwords whose service is `containerContext.resourceName`.
+`ContainerRuntime` gives each container a private directory, builds an app-defined instance for it, shares that instance across scenes, and owns its work. Retirement stops the work and hides the container; `bootstrap()` at the next launch erases its directory, preferences domain, and Keychain items. Erase in `shutdown()` whatever must not stay on the device until then. Store Keychain items as generic passwords whose service is `containerContext.resourceName`.
 
 Work started with `containerContext.task` runs on [swift-concurrency-task-manager](https://github.com/VergeGroup/swift-concurrency-task-manager). Pass `key` and `mode` to control overlapping work, such as `task(key: "refresh", mode: .dropIfBusy)`. Retirement cancels all of it and waits for it to finish.
 

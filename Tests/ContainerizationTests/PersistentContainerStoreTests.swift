@@ -324,7 +324,7 @@ struct PersistentContainerStoreTests {
   }
 
   @Test
-  func removesOneMarkedContainerAfterItsHook() async throws {
+  func removalLeavesExceptedContainersMarked() async throws {
     defer { removeRoot() }
     let target = try store.create()
     let other = try store.create()
@@ -332,23 +332,12 @@ struct PersistentContainerStoreTests {
     try store.markAsRemoval(other.id)
     let hooked = HookRecorder()
 
-    try await store.removeMarkedContainer(target.id, beforeRemoving: { id in hooked.append(id) })
-    try await store.removeMarkedContainer(target.id)
+    try await store.removeMarkedContainers(except: [other.id], beforeRemoving: { id in hooked.append(id) })
 
     #expect(hooked.ids == [target.id])
     #expect(!FileManager.default.fileExists(atPath: target.directory.path))
     #expect(FileManager.default.fileExists(atPath: other.directory.path))
-  }
-
-  @Test
-  func refusesToRemoveAContainerInUse() async throws {
-    defer { removeRoot() }
-    let location = try store.create()
-
-    await #expect(throws: PersistentContainerStore.Error.notMarkedAsRemoval(location.id)) {
-      try await store.removeMarkedContainer(location.id)
-    }
-    #expect(try store.load(location.id) == location)
+    #expect(try store.list().isEmpty)
   }
 
   private func removeRoot() {

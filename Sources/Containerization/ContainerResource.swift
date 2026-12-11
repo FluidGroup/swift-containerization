@@ -5,7 +5,7 @@ import Security
 /// Keychain items; tests substitute a recording resource.
 ///
 /// Each container has a resource name, `<namespace>+<container ID>`. A resource derives its
-/// storage from that name and erases it when the runtime removes the container.
+/// storage from that name and erases it when bootstrap removes the container.
 protocol ContainerResource: Sendable {
 
   /// Erases what this resource stored under `name`. Erasing absent data succeeds.

@@ -112,7 +112,7 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func aFailedStartShutsDownAndDiscardsTheNewContainer() async throws {
+  func aFailedStartShutsDownAndTheNextLaunchErasesTheContainer() async throws {
     let runtime = makeRuntime()
 
     await #expect(throws: Session.BuildFailure.self) {
@@ -123,6 +123,10 @@ final class ContainerRuntimeTests {
     let leftover = try #require(Session.lastResourceName)
     #expect(runtime.entries.isEmpty)
     #expect(try PersistentContainerStore(rootDirectory: root).list().isEmpty)
+
+    try await makeRuntime().bootstrap()
+
+    #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
     #expect(UserDefaults(suiteName: leftover)?.object(forKey: "built") == nil)
   }
 
@@ -140,37 +144,66 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func retirementDrainsWorkBeforeErasingStorage() async throws {
+  func retirementDrainsWorkAndTheNextLaunchErasesStorage() async throws {
     let runtime = makeRuntime()
     let session = try await create(.init(environment: "production"), in: runtime)
     let context = session.context
-    let directory = context.directory
+    let container = context.directory.deletingLastPathComponent()
     context.defaults.set(1, forKey: "count")
     let probe = WorkProbe()
 
     context.task {
       await probe.start()
       try? await Task.sleep(for: .seconds(60))
-      await probe.finish(directoryExisted: FileManager.default.fileExists(atPath: directory.path))
+      await probe.finish()
     }
     await probe.waitUntilStarted()
     try await runtime.retire(context.id)
 
-    #expect(await probe.directoryExistedAtFinish == true)
+    #expect(await probe.isFinished)
     #expect(session.didShutdown)
     #expect(!context.isActive)
     #expect(context.ifActive { true } == nil)
     #expect(context.task {} == nil)
     #expect(runtime.entries.isEmpty)
-    #expect(!FileManager.default.fileExists(atPath: directory.path))
+    #expect(FileManager.default.fileExists(atPath: context.directory.path))
+    #expect(context.defaults.integer(forKey: "count") == 1)
+
+    let relaunched = makeRuntime()
+    try await relaunched.bootstrap()
+
+    #expect(relaunched.entries.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: container.path))
     #expect(UserDefaults(suiteName: context.resourceName)?.object(forKey: "count") == nil)
+  }
+
+  @Test
+  func bootstrapNeverErasesContainersUsedInTheSameLaunch() async throws {
+    let restoredID = try await makeRuntime().create(.init(environment: "production")).id
+    let resource = RecordingResource(failuresLeft: 0)
+    let runtime = makeRuntime(resources: [resource])
+    let created = try await create(.init(environment: "production"), in: runtime)
+    try await runtime.retire(created.context.id)
+    try await runtime.bootstrap()
+    try await runtime.retire(restoredID)
+
+    try await runtime.bootstrap()
+
+    #expect(runtime.entries.isEmpty)
+    #expect(resource.erased.isEmpty)
+    #expect(resource.orphanSweeps.last?.keeping == [created.context.id, restoredID])
+    #expect(FileManager.default.fileExists(atPath: created.context.directory.path))
+
+    try await makeRuntime(resources: [resource]).bootstrap()
+
+    #expect(resource.erased.count == 2)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
   }
 
   @Test
   func retirementAwaitsWorkThatNewerWorkReplaced() async throws {
     let runtime = makeRuntime()
     let context = try await create(.init(environment: "production"), in: runtime).context
-    let directory = context.directory
     let probe = WorkProbe()
 
     context.task(key: "load", mode: .dropCurrent) {
@@ -179,14 +212,14 @@ final class ContainerRuntimeTests {
       await Task.detached {
         try? await Task.sleep(for: .milliseconds(200))
       }.value
-      await probe.finish(directoryExisted: FileManager.default.fileExists(atPath: directory.path))
+      await probe.finish()
     }
     await probe.waitUntilStarted()
     context.task(key: "load", mode: .dropCurrent) {
     }
     try await runtime.retire(context.id)
 
-    #expect(await probe.directoryExistedAtFinish == true)
+    #expect(await probe.isFinished)
   }
 
   @Test
@@ -241,21 +274,22 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func aFailedErasureIsRetriedAtTheNextBootstrap() async throws {
+  func aFailedErasureIsRetriedAtTheNextLaunch() async throws {
     let resource = RecordingResource(failuresLeft: 1)
     let runtime = makeRuntime(resources: [resource])
     let session = try await create(.init(environment: "production"), in: runtime)
     let container = session.context.directory.deletingLastPathComponent()
+    try await runtime.retire(session.context.id)
+    #expect(resource.erased.isEmpty)
 
-    await #expect(throws: ContainerRuntimeError.self) {
-      try await runtime.retire(session.context.id)
-    }
-    #expect(runtime.entries.isEmpty)
+    let failed = try await makeRuntime(resources: [resource]).bootstrap()
+
+    #expect(failed.removalFailures[session.context.id] is RecordingResource.Failure)
     #expect(FileManager.default.fileExists(atPath: container.path))
 
-    let report = try await makeRuntime(resources: [resource]).bootstrap()
+    let retried = try await makeRuntime(resources: [resource]).bootstrap()
 
-    #expect(report.removalFailures.isEmpty)
+    #expect(retried.removalFailures.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: container.path))
     #expect(resource.erased == [session.context.resourceName, session.context.resourceName])
   }
@@ -383,7 +417,7 @@ private final class Guest: ContainerInstance {
 
 private actor WorkProbe {
 
-  private(set) var directoryExistedAtFinish: Bool?
+  private(set) var isFinished = false
   private var hasStarted = false
 
   func start() {
@@ -396,8 +430,8 @@ private actor WorkProbe {
     }
   }
 
-  func finish(directoryExisted: Bool) {
-    directoryExistedAtFinish = directoryExisted
+  func finish() {
+    isFinished = true
   }
 
 }

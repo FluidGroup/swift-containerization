@@ -13,7 +13,7 @@ public final class ContainerContext<Configuration: Sendable> {
   public let id: ContainerID
   /// The configuration the container was created with. It never changes; create a new container for another one.
   public let configuration: Configuration
-  /// The app's files. The runtime creates it before building the instance and deletes it on retirement.
+  /// The app's files. The runtime creates it before building the instance and deletes it at the launch after retirement.
   public let directory: URL
   /// The name of the preferences domain, `<namespace>+<container ID>`. Use it to name other storage kept outside `directory`.
   public let resourceName: String
@@ -44,7 +44,7 @@ public final class ContainerContext<Configuration: Sendable> {
   }
 
   /// Starts work owned by this container. Retirement cancels it and waits for it to finish
-  /// before deleting any storage. Work cancelled before it started never runs.
+  /// before retirement finishes. Work cancelled before it started never runs.
   ///
   /// Returns `nil` without running `operation` once the container is retiring.
   ///
