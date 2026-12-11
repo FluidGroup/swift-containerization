@@ -3,9 +3,9 @@ import Foundation
 /// Manages one persistent directory per container ID beneath an application-supplied root.
 ///
 /// The store validates the entry at `<root>/<ID>`. The application owns the root itself.
-public struct PersistentContainerStore: Sendable {
+struct PersistentContainerStore: Sendable {
 
-  public enum Error: Swift.Error, Equatable {
+  enum Error: Swift.Error, Equatable {
     case alreadyExists(ContainerID)
     case notFound(ContainerID)
     /// A file or symbolic link occupies the container's path.
@@ -27,14 +27,14 @@ public struct PersistentContainerStore: Sendable {
   /// The directory that holds one subdirectory per container, named by its ID.
   private let rootDirectory: URL
 
-  public init(rootDirectory: URL) {
+  init(rootDirectory: URL) {
     self.rootDirectory = rootDirectory
   }
 
   /// Issues a new UUID-backed ID and creates its container.
   ///
   /// An ID whose path is already taken is discarded and another one is issued.
-  public func create() throws -> ContainerLocation {
+  func create() throws -> ContainerLocation {
     try create(issuingID: { .init(UUID()) })
   }
 
@@ -51,7 +51,7 @@ public struct PersistentContainerStore: Sendable {
   /// Creates the directory for a new container with POSIX permissions `0700`.
   ///
   /// Fails with `Error.alreadyExists` when the container exists, leaving it untouched.
-  public func create(_ id: ContainerID) throws -> ContainerLocation {
+  func create(_ id: ContainerID) throws -> ContainerLocation {
     let directory = directory(for: id)
 
     try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
@@ -77,7 +77,7 @@ public struct PersistentContainerStore: Sendable {
   }
 
   /// Opens an existing container without creating or changing anything.
-  public func load(_ id: ContainerID) throws -> ContainerLocation {
+  func load(_ id: ContainerID) throws -> ContainerLocation {
     switch try entry(for: id) {
     case .container:
       return .init(id: id, directory: directory(for: id))
@@ -93,7 +93,7 @@ public struct PersistentContainerStore: Sendable {
   /// Loads the container, or creates it when it does not exist yet.
   ///
   /// Concurrent calls for one ID converge on the same container.
-  public func prepare(_ id: ContainerID) throws -> ContainerLocation {
+  func prepare(_ id: ContainerID) throws -> ContainerLocation {
     do {
       return try load(id)
     } catch Error.notFound {
@@ -108,14 +108,14 @@ public struct PersistentContainerStore: Sendable {
   /// Lists the containers under the root, excluding those marked for removal.
   ///
   /// A missing root is an empty inventory. An unreadable root throws.
-  public func list() throws -> [ContainerID] {
+  func list() throws -> [ContainerID] {
     try candidateIDs().filter { try entry(for: $0) == .container }
   }
 
   /// Marks a container for removal. Its data stays in place until `removeMarkedContainers()` runs.
   ///
   /// The mark cannot be withdrawn. Marking an already marked container does nothing.
-  public func markAsRemoval(_ id: ContainerID) throws {
+  func markAsRemoval(_ id: ContainerID) throws {
     switch try entry(for: id) {
     case .container:
       try Data().write(to: removalMarker(for: id))
@@ -136,7 +136,7 @@ public struct PersistentContainerStore: Sendable {
   /// Returns the containers that could not be inspected or deleted; the next call retries them.
   /// Throws when the root cannot be read, in which case nothing was deleted.
   @discardableResult
-  public func removeMarkedContainers(
+  func removeMarkedContainers(
     beforeRemoving: @Sendable (ContainerID) async throws -> Void = { _ in }
   ) async throws -> [ContainerID: any Swift.Error] {
     var failures: [ContainerID: any Swift.Error] = [:]
@@ -159,7 +159,7 @@ public struct PersistentContainerStore: Sendable {
   /// Deletes one container that was marked for removal. A container that is already gone counts as removed.
   ///
   /// Fails with `Error.notMarkedAsRemoval` for a container that is still in use.
-  public func removeMarkedContainer(
+  func removeMarkedContainer(
     _ id: ContainerID,
     beforeRemoving: @Sendable (ContainerID) async throws -> Void = { _ in }
   ) async throws {

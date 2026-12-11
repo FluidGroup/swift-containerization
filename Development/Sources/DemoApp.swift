@@ -26,7 +26,7 @@ final class AppUIContext {
 
   init() {
     self.runtime = .init(
-      store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions", directoryHint: .isDirectory)),
+      rootDirectory: .applicationSupportDirectory.appending(path: "Sessions", directoryHint: .isDirectory),
       namespace: "app.fluidgroup.ContainerRuntimeDemo"
     ) { context in
       SessionUIContext(services: SessionServices(containerContext: context))

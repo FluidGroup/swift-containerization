@@ -38,7 +38,7 @@ final class ContainerRuntimeTests {
 
   @Test
   func reportsAContainerWhoseConfigurationDoesNotDecode() async throws {
-    let guests = ContainerRuntime<Guest>(store: .init(rootDirectory: root), namespace: namespace, resources: []) { context in
+    let guests = ContainerRuntime<Guest>(rootDirectory: root, namespace: namespace, resources: []) { context in
       Guest(context: context)
     }
     let entry = try await guests.create(.init(nickname: "Taylor"))
@@ -297,7 +297,7 @@ final class ContainerRuntimeTests {
   }
 
   private func makeRuntime(resources: [any ContainerResource] = [UserDefaultsResource()]) -> ContainerRuntime<Session> {
-    .init(store: .init(rootDirectory: root), namespace: namespace, resources: resources) { context in
+    .init(rootDirectory: root, namespace: namespace, resources: resources) { context in
       Session(context: context)
     }
   }

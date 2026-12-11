@@ -56,7 +56,7 @@ public enum ContainerRuntimeError: Swift.Error {
 
  ```swift
  let runtime = ContainerRuntime(
-   store: .init(rootDirectory: .applicationSupportDirectory.appending(path: "Sessions")),
+   rootDirectory: .applicationSupportDirectory.appending(path: "Sessions"),
    namespace: "com.example.app"
  ) { context in
    SessionUIContext(services: SessionServices(containerContext: context))
@@ -164,18 +164,20 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   /// (`ContainerContext.defaults`), and its generic-password Keychain items, the ones whose service is
   /// `ContainerContext.resourceName`. At bootstrap it also erases such domains and items left without a container.
   ///
+  /// - `rootDirectory` holds one private directory per container. It is created when the first container is,
+  ///   and each runtime needs its own.
   /// - `namespace` prefixes every resource name. It must not contain `+`.
   /// - `keychainAccessGroup` limits Keychain erasure to one access group; `nil` uses the app's default.
   /// - `makeInstance` builds the object graph, such as services and stores, without waiting.
   ///   Work that awaits belongs in `ContainerInstance.start()`.
   public convenience init(
-    store: PersistentContainerStore,
+    rootDirectory: URL,
     namespace: String,
     keychainAccessGroup: String? = nil,
     makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
   ) {
     self.init(
-      store: store,
+      rootDirectory: rootDirectory,
       namespace: namespace,
       resources: [UserDefaultsResource(), KeychainResource(accessGroup: keychainAccessGroup)],
       makeInstance: makeInstance
@@ -183,14 +185,14 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   }
 
   init(
-    store: PersistentContainerStore,
+    rootDirectory: URL,
     namespace: String,
     resources: [any ContainerResource],
     makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
   ) {
     precondition(!namespace.isEmpty && !namespace.contains("+"), "A namespace must be non-empty and must not contain '+'.")
 
-    self.store = store
+    self.store = .init(rootDirectory: rootDirectory)
     self.namespace = namespace
     self.resources = resources
     self.makeInstance = makeInstance
