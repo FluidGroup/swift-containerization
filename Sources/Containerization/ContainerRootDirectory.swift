@@ -10,7 +10,7 @@ import Foundation
 public struct ContainerRootDirectory: Hashable, Sendable {
 
   /// The directory itself. It need not exist; the first container creates it.
-  let url: URL
+  public let url: URL
 
   /// Uses any directory, such as one in an app group container.
   public init(url: URL) {
@@ -23,7 +23,12 @@ public struct ContainerRootDirectory: Hashable, Sendable {
   /// with the bundle identifier there, such as `"com.example.app/Sessions"`.
   public static func applicationSupport(_ path: String) -> Self {
     precondition(!path.isEmpty, "Containers need a directory of their own inside Application Support.")
-    return .init(url: .applicationSupportDirectory.appending(path: path, directoryHint: .isDirectory))
+    return .init(
+      url: .applicationSupportDirectory.appending(
+        path: path,
+        directoryHint: .isDirectory
+      )
+    )
   }
 
 }
