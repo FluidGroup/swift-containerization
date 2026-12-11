@@ -1,2 +1,6 @@
 /.build/
 /.swiftpm/
+Development/*.xcodeproj
+Development/*.xcworkspace
+Development/Derived/
+/Package.resolved

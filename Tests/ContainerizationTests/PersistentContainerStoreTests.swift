@@ -53,9 +53,9 @@ struct PersistentContainerStoreTests {
     let free = ContainerID(UUID())
     var issued = [existing.id, marked.id, free]
 
-    let context = try store.create(issuingID: { issued.removeFirst() })
+    let location = try store.create(issuingID: { issued.removeFirst() })
 
-    #expect(context.id == free)
+    #expect(location.id == free)
     #expect(issued.isEmpty)
     #expect(try store.load(existing.id) == existing)
   }
@@ -64,8 +64,8 @@ struct PersistentContainerStoreTests {
   func createsDirectoriesOnlyTheOwnerCanAccess() throws {
     defer { removeRoot() }
 
-    let context = try store.create()
-    let permissions = try FileManager.default.attributesOfItem(atPath: context.directory.path)[.posixPermissions]
+    let location = try store.create()
+    let permissions = try FileManager.default.attributesOfItem(atPath: location.directory.path)[.posixPermissions]
 
     #expect(permissions as? Int == 0o700)
   }
@@ -112,16 +112,16 @@ struct PersistentContainerStoreTests {
     let store = store
     let id = ContainerID(UUID())
 
-    let contexts = try await withThrowingTaskGroup(of: ContainerContext.self) { group in
+    let locations = try await withThrowingTaskGroup(of: ContainerLocation.self) { group in
       for _ in 0..<16 {
         group.addTask {
           try store.prepare(id)
         }
       }
-      return try await group.reduce(into: Set<ContainerContext>()) { $0.insert($1) }
+      return try await group.reduce(into: Set<ContainerLocation>()) { $0.insert($1) }
     }
 
-    #expect(contexts.count == 1)
+    #expect(locations.count == 1)
     #expect(try store.list() == [id])
   }
 
@@ -247,25 +247,25 @@ struct PersistentContainerStoreTests {
   @Test
   func aFailedRemovalStaysMarkedAndIsRetried() async throws {
     defer { removeRoot() }
-    let context = try store.create()
-    let locked = context.directory.appending(path: "locked", directoryHint: .isDirectory)
+    let location = try store.create()
+    let locked = location.directory.appending(path: "locked", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: false)
     try Data([1]).write(to: locked.appending(path: "state"))
-    try store.markAsRemoval(context.id)
+    try store.markAsRemoval(location.id)
 
     try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.path)
     let failures = try await store.removeMarkedContainers()
 
-    #expect(Array(failures.keys) == [context.id])
-    #expect(throws: PersistentContainerStore.Error.markedAsRemoval(context.id)) {
-      try store.load(context.id)
+    #expect(Array(failures.keys) == [location.id])
+    #expect(throws: PersistentContainerStore.Error.markedAsRemoval(location.id)) {
+      try store.load(location.id)
     }
 
     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
     let retryFailures = try await store.removeMarkedContainers()
 
     #expect(retryFailures.isEmpty)
-    #expect(!FileManager.default.fileExists(atPath: context.directory.path))
+    #expect(!FileManager.default.fileExists(atPath: location.directory.path))
   }
 
   @Test
@@ -305,8 +305,58 @@ struct PersistentContainerStoreTests {
     }
   }
 
+  @Test
+  func aFailingHookKeepsTheContainerMarked() async throws {
+    defer { removeRoot() }
+    let location = try store.create()
+    try store.markAsRemoval(location.id)
+    struct HookFailure: Swift.Error {}
+
+    let failures = try await store.removeMarkedContainers(beforeRemoving: { _ in throw HookFailure() })
+
+    #expect(failures[location.id] is HookFailure)
+    #expect(FileManager.default.fileExists(atPath: location.directory.path))
+
+    let retryFailures = try await store.removeMarkedContainers()
+
+    #expect(retryFailures.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: location.directory.path))
+  }
+
+  @Test
+  func removalLeavesExceptedContainersMarked() async throws {
+    defer { removeRoot() }
+    let target = try store.create()
+    let other = try store.create()
+    try store.markAsRemoval(target.id)
+    try store.markAsRemoval(other.id)
+    let hooked = HookRecorder()
+
+    try await store.removeMarkedContainers(except: [other.id], beforeRemoving: { id in hooked.append(id) })
+
+    #expect(hooked.ids == [target.id])
+    #expect(!FileManager.default.fileExists(atPath: target.directory.path))
+    #expect(FileManager.default.fileExists(atPath: other.directory.path))
+    #expect(try store.list().isEmpty)
+  }
+
   private func removeRoot() {
     try? FileManager.default.removeItem(at: root)
+  }
+
+}
+
+private final class HookRecorder: @unchecked Sendable {
+
+  private let lock = NSLock()
+  private var recorded: [ContainerID] = []
+
+  var ids: [ContainerID] {
+    lock.withLock { recorded }
+  }
+
+  func append(_ id: ContainerID) {
+    lock.withLock { recorded.append(id) }
   }
 
 }
