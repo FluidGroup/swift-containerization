@@ -38,7 +38,7 @@ final class ContainerRuntimeTests {
 
   @Test
   func reportsAContainerWhoseConfigurationDoesNotDecode() async throws {
-    let guests = ContainerRuntime<Guest>(rootDirectory: .init(url: root), namespace: namespace, resources: []) { context in
+    let guests = ContainerRuntime<Guest>(rootDirectory: .init(url: root), namespace: namespace) { context in
       Guest(context: context)
     }
     let entry = try await guests.create(.init(nickname: "Taylor"))
@@ -179,24 +179,26 @@ final class ContainerRuntimeTests {
 
   @Test
   func bootstrapNeverErasesContainersUsedInTheSameLaunch() async throws {
-    let restoredID = try await makeRuntime().create(.init(environment: "production")).id
-    let resource = RecordingResource(failuresLeft: 0)
-    let runtime = makeRuntime(resources: [resource])
-    let created = try await create(.init(environment: "production"), in: runtime)
-    try await runtime.retire(created.context.id)
+    let restored = try await create(.init(environment: "production"), in: makeRuntime()).context
+    let runtime = makeRuntime()
+    let created = try await create(.init(environment: "production"), in: runtime).context
+    try await runtime.retire(created.id)
     try await runtime.bootstrap()
-    try await runtime.retire(restoredID)
+    try await runtime.retire(restored.id)
 
     try await runtime.bootstrap()
 
     #expect(runtime.entries.isEmpty)
-    #expect(resource.erased.isEmpty)
-    #expect(resource.orphanSweeps.last?.keeping == [created.context.id, restoredID])
-    #expect(FileManager.default.fileExists(atPath: created.context.directory.path))
+    for context in [created, restored] {
+      #expect(context.defaults.bool(forKey: "built"))
+      #expect(FileManager.default.fileExists(atPath: context.directory.path))
+    }
 
-    try await makeRuntime(resources: [resource]).bootstrap()
+    try await makeRuntime().bootstrap()
 
-    #expect(resource.erased.count == 2)
+    for context in [created, restored] {
+      #expect(context.defaults.object(forKey: "built") == nil)
+    }
     #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
   }
 
@@ -274,34 +276,53 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func aFailedErasureIsRetriedAtTheNextLaunch() async throws {
-    let resource = RecordingResource(failuresLeft: 1)
-    let runtime = makeRuntime(resources: [resource])
-    let session = try await create(.init(environment: "production"), in: runtime)
-    let container = session.context.directory.deletingLastPathComponent()
-    try await runtime.retire(session.context.id)
-    #expect(resource.erased.isEmpty)
+  func aFailedRemovalIsReportedAndRetriedAtTheNextLaunch() async throws {
+    let runtime = makeRuntime()
+    let context = try await create(.init(environment: "production"), in: runtime).context
+    let directory = context.directory
+    try Data([1]).write(to: directory.appending(path: "note"))
+    try await runtime.retire(context.id)
 
-    let failed = try await makeRuntime(resources: [resource]).bootstrap()
+    do {
+      try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+      defer {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+      }
 
-    #expect(failed.removalFailures[session.context.id] is RecordingResource.Failure)
-    #expect(FileManager.default.fileExists(atPath: container.path))
+      let failed = try await makeRuntime().bootstrap()
 
-    let retried = try await makeRuntime(resources: [resource]).bootstrap()
+      #expect(failed.removalFailures[context.id] != nil)
+      #expect(context.defaults.object(forKey: "built") == nil)
+      #expect(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    let retried = try await makeRuntime().bootstrap()
 
     #expect(retried.removalFailures.isEmpty)
-    #expect(!FileManager.default.fileExists(atPath: container.path))
-    #expect(resource.erased == [session.context.resourceName, session.context.resourceName])
+    #expect(!FileManager.default.fileExists(atPath: directory.deletingLastPathComponent().path))
   }
 
   @Test
-  func bootstrapKeepsResourcesOfStoredContainers() async throws {
-    let resource = RecordingResource(failuresLeft: 0)
-    let session = try await create(.init(environment: "production"), in: makeRuntime(resources: [resource]))
+  func bootstrapClearsOnlyDefaultsOfMarkedContainers() async throws {
+    let runtime = makeRuntime()
+    let kept = try await create(.init(environment: "production"), in: runtime).context
+    let retired = try await create(.init(environment: "production"), in: runtime).context
+    let unrelatedName = "\(namespace)+\(UUID().uuidString)"
+    let unrelated = try #require(UserDefaults(suiteName: unrelatedName))
+    defer {
+      unrelated.removePersistentDomain(forName: unrelatedName)
+      kept.defaults.removePersistentDomain(forName: kept.resourceName)
+    }
+    unrelated.set(3, forKey: "count")
+    kept.defaults.set(2, forKey: "count")
+    retired.defaults.set(1, forKey: "count")
+    try await runtime.retire(retired.id)
 
-    try await makeRuntime(resources: [resource]).bootstrap()
+    try await makeRuntime().bootstrap()
 
-    #expect(resource.orphanSweeps == [.init(prefix: namespace + "+", keeping: [session.context.id])])
+    #expect(retired.defaults.object(forKey: "count") == nil)
+    #expect(kept.defaults.integer(forKey: "count") == 2)
+    #expect(unrelated.integer(forKey: "count") == 3)
   }
 
   private func isIdle(_ phase: ContainerRuntime<Session>.Entry.Phase) -> Bool {
@@ -330,8 +351,8 @@ final class ContainerRuntimeTests {
     return try #require(entry.instance)
   }
 
-  private func makeRuntime(resources: [any ContainerResource] = [UserDefaultsResource()]) -> ContainerRuntime<Session> {
-    .init(rootDirectory: .init(url: root), namespace: namespace, resources: resources) { context in
+  private func makeRuntime() -> ContainerRuntime<Session> {
+    .init(rootDirectory: .init(url: root), namespace: namespace) { context in
       Session(context: context)
     }
   }
@@ -432,50 +453,6 @@ private actor WorkProbe {
 
   func finish() {
     isFinished = true
-  }
-
-}
-
-private final class RecordingResource: ContainerResource, @unchecked Sendable {
-
-  struct Sweep: Equatable {
-    let prefix: String
-    let keeping: Set<ContainerID>
-  }
-
-  struct Failure: Error {}
-
-  private let lock = NSLock()
-  private var failuresLeft: Int
-  private var erasedNames: [String] = []
-  private var sweeps: [Sweep] = []
-
-  init(failuresLeft: Int) {
-    self.failuresLeft = failuresLeft
-  }
-
-  var erased: [String] {
-    lock.withLock { erasedNames }
-  }
-
-  var orphanSweeps: [Sweep] {
-    lock.withLock { sweeps }
-  }
-
-  func erase(name: String) throws {
-    try lock.withLock {
-      erasedNames.append(name)
-      if failuresLeft > 0 {
-        failuresLeft -= 1
-        throw Failure()
-      }
-    }
-  }
-
-  func eraseOrphans(prefix: String, keeping: Set<ContainerID>) throws {
-    lock.withLock {
-      sweeps.append(.init(prefix: prefix, keeping: keeping))
-    }
   }
 
 }

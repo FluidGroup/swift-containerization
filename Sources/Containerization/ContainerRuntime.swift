@@ -131,8 +131,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     public let removalFailures: [ContainerID: any Swift.Error]
     /// Containers kept on disk whose configuration could not be read. They are not restored.
     public let unreadable: [ContainerID: any Swift.Error]
-    /// Errors from erasing preferences domains and Keychain items left without a container.
-    public let orphanFailures: [any Swift.Error]
   }
 
   private struct Metadata: Codable {
@@ -147,54 +145,33 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
 
   /// The directories of the containers. The runtime creates, marks and removes containers through it.
   @ObservationIgnored private let store: PersistentContainerStore
-  /// The prefix of every resource name, so this runtime's preferences domains and Keychain items never collide with others.
+  /// Keeps this runtime's preferences domains separate from those of other runtimes.
   @ObservationIgnored private let namespace: String
   /// Builds the instance of a container from its context. It runs once per build.
   @ObservationIgnored private let makeInstance: @MainActor (ContainerContext<Configuration>) throws -> Instance
-  /// Storage outside the directories that bootstrap erases: preferences domains and Keychain items.
-  /// Tests substitute a recording resource.
-  @ObservationIgnored private let resources: [any ContainerResource]
   /// Containers this runtime has created or restored, including retired ones. Bootstrap never erases them,
   /// because the app may still hold objects that use their storage.
   @ObservationIgnored private var usedIDs: Set<ContainerID> = []
 
   /// Creates a runtime whose containers are built by `makeInstance`.
   ///
-  /// At the launch after a container's retirement, `bootstrap()` erases its directory, its preferences domain
-  /// (`ContainerContext.defaults`), and its generic-password Keychain items, the ones whose service is
-  /// `ContainerContext.resourceName`. It also erases such domains and items left without a container.
+  /// At the next launch after retirement, `bootstrap()` clears the container's UserDefaults
+  /// suite and removes its directory. The app manages any other storage it creates.
   ///
   /// - `rootDirectory` holds one private directory per container. It is created when the first container is,
   ///   and each runtime needs its own.
   /// - `namespace` prefixes every resource name. It must not contain `+`.
-  /// - `keychainAccessGroup` limits Keychain erasure to one access group; `nil` uses the app's default.
   /// - `makeInstance` builds the object graph, such as services and stores, without waiting.
   ///   Work that awaits belongs in `ContainerInstance.start()`.
-  public convenience init(
+  public init(
     rootDirectory: ContainerRootDirectory,
     namespace: String,
-    keychainAccessGroup: String? = nil,
-    makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
-  ) {
-    self.init(
-      rootDirectory: rootDirectory,
-      namespace: namespace,
-      resources: [UserDefaultsResource(), KeychainResource(accessGroup: keychainAccessGroup)],
-      makeInstance: makeInstance
-    )
-  }
-
-  init(
-    rootDirectory: ContainerRootDirectory,
-    namespace: String,
-    resources: [any ContainerResource],
     makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
   ) {
     precondition(!namespace.isEmpty && !namespace.contains("+"), "A namespace must be non-empty and must not contain '+'.")
 
     self.store = .init(rootDirectory: rootDirectory.url)
     self.namespace = namespace
-    self.resources = resources
     self.makeInstance = makeInstance
   }
 
@@ -204,9 +181,8 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
 
   /// Cleans up after earlier launches and loads the retained containers. Call it once at launch.
   ///
-  /// This is the only place that erases storage: of retired containers, of containers whose creation
-  /// never finished, and orphaned resources. Containers used in this launch wait for the next one.
-  /// Instances are built later, on demand.
+  /// Clears the defaults and directories of retired containers and unfinished creations.
+  /// Containers used in this launch wait for the next one. Instances are built on demand.
   @discardableResult
   public func bootstrap() async throws -> BootstrapReport {
     for id in try store.list()
@@ -214,22 +190,14 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       try store.markAsRemoval(id)
     }
 
-    let removalFailures = try await store.removeMarkedContainers(except: usedIDs, beforeRemoving: eraser())
-
-    let live = try store.list()
-    let keeping = Set(live).union(removalFailures.keys).union(usedIDs)
-    var orphanFailures: [any Swift.Error] = []
-    for resource in resources {
-      do {
-        try resource.eraseOrphans(prefix: namespace + "+", keeping: keeping)
-      } catch {
-        orphanFailures.append(error)
-      }
+    let removalFailures = try await store.removeMarkedContainers(except: usedIDs) { id in
+      let name = self.resourceName(for: id)
+      UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
     }
 
     var unreadable: [ContainerID: any Swift.Error] = [:]
     var loaded: [Entry] = []
-    for id in live where !usedIDs.contains(id) {
+    for id in try store.list() where !usedIDs.contains(id) {
       do {
         let data = try Data(contentsOf: metadataURL(for: id))
         let metadata = try JSONDecoder().decode(Metadata.self, from: data)
@@ -244,7 +212,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     usedIDs.formUnion(loaded.map(\.id))
     entries += loaded.sorted { $0.createdAt < $1.createdAt }
 
-    return .init(removalFailures: removalFailures, unreadable: unreadable, orphanFailures: orphanFailures)
+    return .init(removalFailures: removalFailures, unreadable: unreadable)
   }
 
   /// Creates a container, builds its instance, and returns its running entry.
@@ -306,8 +274,8 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
    2. Closes admission, calls `shutdown()`, then cancels and awaits the context's tasks.
    3. Removes it from `entries`.
 
-   Until that launch the storage stays on the device, including credentials in the Keychain. Erase in
-   `shutdown()` whatever must not wait.
+   The directory and defaults remain on the device until then. Erase in `shutdown()`
+   whatever must not wait.
 
    Concurrent calls join one retirement. Retiring an unknown container does nothing.
    Throws only when the container could not be marked, in which case it keeps running.
@@ -444,16 +412,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     entries.removeAll { $0 === entry }
   }
 
-  /// Erases what a container stored outside its directory.
-  private func eraser() -> @Sendable (ContainerID) throws -> Void {
-    { [namespace, resources] id in
-      for resource in resources {
-        try resource.erase(name: "\(namespace)+\(id.rawValue)")
-      }
-    }
-  }
-
-  private func resourceName(for id: ContainerID) -> String {
+  private nonisolated func resourceName(for id: ContainerID) -> String {
     "\(namespace)+\(id.rawValue)"
   }
 
