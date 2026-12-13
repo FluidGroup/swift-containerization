@@ -72,7 +72,7 @@ The closure passed to `ContainerRuntime` builds every instance: for a new contai
 
 ## Demo
 
-`Development/` holds an iPhone, iPad, and Mac app. A window with nothing selected shows the container picker: open or end a saved container, or create one for an environment. The toolbar menu switches containers or returns to the picker, and each window can show a different container.
+`Development/` holds an iPhone, iPad, and Mac app. Select a saved container in the sidebar or create one for an environment. The detail pane shows the selected session. On compact screens, use Back to return to the list. Each window has its own selection. Use a row’s context menu to end a container or open it in a new window on supported devices.
 
 Use **Check In Now** to save a timestamp in the selected container’s SwiftData store. Switch containers to see their separate histories, or reopen a saved container to see its previous check-ins.
 

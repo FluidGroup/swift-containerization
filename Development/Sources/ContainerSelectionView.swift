@@ -9,40 +9,20 @@ struct ContainerSelectionView: View {
 
   @State private var environment: DemoEnvironment = .production
   @State private var isCreating = false
-  @Environment(\.openWindow) private var openWindow
-  @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
 
   var body: some View {
-    Form {
+    List(selection: $selectedID) {
       Section {
         if runtime.entries.isEmpty {
           Text("No containers yet. Create one below.")
             .foregroundStyle(.secondary)
         } else {
           ForEach(runtime.entries) { entry in
-            HStack {
+            NavigationLink(value: entry.id.rawValue) {
               SessionRow(entry: entry)
-              Button("Open") {
-                selectedID = entry.id.rawValue
-              }
-              .buttonStyle(.borderedProminent)
-              Menu {
-                if supportsMultipleWindows {
-                  Button("Open in New Window", systemImage: "macwindow.badge.plus") {
-                    openWindow(value: entry.id.rawValue)
-                  }
-                }
-                Button("End", systemImage: "trash", role: .destructive) {
-                  Task {
-                    try? await runtime.retire(entry.id)
-                  }
-                }
-              } label: {
-                Image(systemName: "ellipsis.circle")
-              }
-              .menuStyle(.button)
-              .buttonStyle(.borderless)
-              .fixedSize()
+            }
+            .contextMenu {
+              ContainerActions(runtime: runtime, entry: entry, selectedID: $selectedID)
             }
           }
         }
@@ -56,6 +36,7 @@ struct ContainerSelectionView: View {
             Text(environment.rawValue.capitalized).tag(environment)
           }
         }
+        .pickerStyle(.menu)
         Button("Create Container") {
           create()
         }
@@ -66,7 +47,7 @@ struct ContainerSelectionView: View {
         Text("Each container has its own directory, SwiftData store, UserDefaults, and Keychain items. Sign in after opening it.")
       }
     }
-    .formStyle(.grouped)
+    .listStyle(.sidebar)
     .navigationTitle("Containers")
   }
 
@@ -78,6 +59,33 @@ struct ContainerSelectionView: View {
       }
       let entry = try await runtime.create(.init(environment: environment))
       selectedID = entry.id.rawValue
+    }
+  }
+
+}
+
+struct ContainerActions: View {
+
+  let runtime: ContainerRuntime<SessionUIContext>
+  let entry: ContainerRuntime<SessionUIContext>.Entry
+  @Binding var selectedID: String?
+
+  @Environment(\.openWindow) private var openWindow
+  @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
+
+  var body: some View {
+    if supportsMultipleWindows {
+      Button("Open in New Window", systemImage: "macwindow.badge.plus") {
+        openWindow(value: entry.id.rawValue)
+      }
+    }
+    Button("End Container", systemImage: "trash", role: .destructive) {
+      if selectedID == entry.id.rawValue {
+        selectedID = nil
+      }
+      Task {
+        try? await runtime.retire(entry.id)
+      }
     }
   }
 
