@@ -49,12 +49,12 @@ public final class ContainerContext<Configuration: Sendable> {
   /// Returns `nil` without running `operation` once the container is retiring.
   ///
   /// - Parameters:
-  ///   - key: Work with the same key runs one at a time. By default each call is independent.
-  ///   - mode: What to do when the key already has work: replace it, wait for it, or drop the new one.
+  ///   - key: Groups related work. By default each call is independent.
+  ///   - mode: How to handle work for this key. Defaults to replacing existing work with `.dropCurrent`.
   @discardableResult
   public func task<Return>(
     key: TaskKey = .distinct(),
-    mode: TaskManager.Mode = .dropCurrent,
+    mode: some TaskMode = .dropCurrent,
     @_inheritActorContext _ operation: @Sendable @escaping @isolated(any) () async throws -> Return
   ) -> Task<Return, any Error>? {
     guard isActive else {
