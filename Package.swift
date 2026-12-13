@@ -14,8 +14,16 @@ let package = Package(
       targets: ["Containerization"]
     ),
   ],
+  dependencies: [
+    .package(url: "https://github.com/VergeGroup/swift-concurrency-task-manager.git", from: "3.3.0"),
+  ],
   targets: [
-    .target(name: "Containerization"),
+    .target(
+      name: "Containerization",
+      dependencies: [
+        .product(name: "ConcurrencyTaskManager", package: "swift-concurrency-task-manager"),
+      ]
+    ),
     .testTarget(
       name: "ContainerizationTests",
       dependencies: ["Containerization"]

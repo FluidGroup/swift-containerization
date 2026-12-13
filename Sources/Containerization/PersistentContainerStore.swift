@@ -3,9 +3,9 @@ import Foundation
 /// Manages one persistent directory per container ID beneath an application-supplied root.
 ///
 /// The store validates the entry at `<root>/<ID>`. The application owns the root itself.
-public struct PersistentContainerStore: Sendable {
+struct PersistentContainerStore: Sendable {
 
-  public enum Error: Swift.Error, Equatable {
+  enum Error: Swift.Error, Equatable {
     case alreadyExists(ContainerID)
     case notFound(ContainerID)
     /// A file or symbolic link occupies the container's path.
@@ -23,20 +23,21 @@ public struct PersistentContainerStore: Sendable {
   /// Reserved name of the empty file that marks a container for removal.
   private static let removalMarkerName = ".removal-marker"
 
+  /// The directory that holds one subdirectory per container, named by its ID.
   private let rootDirectory: URL
 
-  public init(rootDirectory: URL) {
+  init(rootDirectory: URL) {
     self.rootDirectory = rootDirectory
   }
 
   /// Issues a new UUID-backed ID and creates its container.
   ///
   /// An ID whose path is already taken is discarded and another one is issued.
-  public func create() throws -> ContainerContext {
+  func create() throws -> ContainerLocation {
     try create(issuingID: { .init(UUID()) })
   }
 
-  func create(issuingID: () -> ContainerID) throws -> ContainerContext {
+  func create(issuingID: () -> ContainerID) throws -> ContainerLocation {
     while true {
       do {
         return try create(issuingID())
@@ -49,7 +50,7 @@ public struct PersistentContainerStore: Sendable {
   /// Creates the directory for a new container with POSIX permissions `0700`.
   ///
   /// Fails with `Error.alreadyExists` when the container exists, leaving it untouched.
-  public func create(_ id: ContainerID) throws -> ContainerContext {
+  func create(_ id: ContainerID) throws -> ContainerLocation {
     let directory = directory(for: id)
 
     try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
@@ -75,7 +76,7 @@ public struct PersistentContainerStore: Sendable {
   }
 
   /// Opens an existing container without creating or changing anything.
-  public func load(_ id: ContainerID) throws -> ContainerContext {
+  func load(_ id: ContainerID) throws -> ContainerLocation {
     switch try entry(for: id) {
     case .container:
       return .init(id: id, directory: directory(for: id))
@@ -91,7 +92,7 @@ public struct PersistentContainerStore: Sendable {
   /// Loads the container, or creates it when it does not exist yet.
   ///
   /// Concurrent calls for one ID converge on the same container.
-  public func prepare(_ id: ContainerID) throws -> ContainerContext {
+  func prepare(_ id: ContainerID) throws -> ContainerLocation {
     do {
       return try load(id)
     } catch Error.notFound {
@@ -106,14 +107,14 @@ public struct PersistentContainerStore: Sendable {
   /// Lists the containers under the root, excluding those marked for removal.
   ///
   /// A missing root is an empty inventory. An unreadable root throws.
-  public func list() throws -> [ContainerID] {
+  func list() throws -> [ContainerID] {
     try candidateIDs().filter { try entry(for: $0) == .container }
   }
 
   /// Marks a container for removal. Its data stays in place until `removeMarkedContainers()` runs.
   ///
   /// The mark cannot be withdrawn. Marking an already marked container does nothing.
-  public func markAsRemoval(_ id: ContainerID) throws {
+  func markAsRemoval(_ id: ContainerID) throws {
     switch try entry(for: id) {
     case .container:
       try Data().write(to: removalMarker(for: id))
@@ -128,18 +129,27 @@ public struct PersistentContainerStore: Sendable {
 
   /// Deletes every container marked for removal. Call it at launch; it runs off the caller's actor.
   ///
+  /// `beforeRemoving` runs first for each container, so data kept outside its directory
+  /// (preferences, Keychain items) can be erased. When it throws, the container stays marked.
+  ///
+  /// Marked containers in `except` are left for a later call.
+  ///
   /// Returns the containers that could not be inspected or deleted; the next call retries them.
   /// Throws when the root cannot be read, in which case nothing was deleted.
   @discardableResult
-  public func removeMarkedContainers() async throws -> [ContainerID: any Swift.Error] {
+  func removeMarkedContainers(
+    except keptIDs: Set<ContainerID> = [],
+    beforeRemoving: @Sendable (ContainerID) async throws -> Void = { _ in }
+  ) async throws -> [ContainerID: any Swift.Error] {
     var failures: [ContainerID: any Swift.Error] = [:]
 
-    for id in try candidateIDs() {
+    for id in try candidateIDs() where !keptIDs.contains(id) {
       do {
         guard try entry(for: id) == .markedContainer else {
           continue
         }
-        try removeMarkedContainer(id)
+        try await beforeRemoving(id)
+        try deleteMarkedContainer(id)
       } catch {
         failures[id] = error
       }
@@ -149,7 +159,7 @@ public struct PersistentContainerStore: Sendable {
   }
 
   /// Deletes the marker last, so an interrupted removal stays marked and resumes on the next call.
-  private func removeMarkedContainer(_ id: ContainerID) throws {
+  private func deleteMarkedContainer(_ id: ContainerID) throws {
     let directory = directory(for: id)
 
     for name in try FileManager.default.contentsOfDirectory(atPath: directory.path)
@@ -201,6 +211,10 @@ public struct PersistentContainerStore: Sendable {
     } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
       return false
     }
+  }
+
+  func containerDirectory(for id: ContainerID) -> URL {
+    directory(for: id)
   }
 
   private func directory(for id: ContainerID) -> URL {

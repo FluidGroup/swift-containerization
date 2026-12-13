@@ -14,6 +14,7 @@ public struct ContainerID: Hashable, Sendable, Codable, CustomStringConvertible 
     case disallowedCharacter
   }
 
+  /// The validated name, used as a directory name and inside resource names. It never contains `+`.
   public let rawValue: String
 
   public var description: String {
