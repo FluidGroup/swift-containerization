@@ -340,14 +340,20 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
           instance = built
           try await built.start()
 
-          // Finish creation inside the shared build. Retirement can take over a successful
-          // build before the creator resumes, and a failed retirement must remain restorable.
           if creating {
+            // Bootstrap discards directories with a preparing marker. Clear it here so
+            // a concurrent retirement that fails leaves the new container restorable.
             try FileManager.default.removeItem(at: preparingMarker(for: entry.id))
           }
           return built
         } catch {
-          context.beginClosing()
+          // The failed build owns cleanup. A retirement already in progress closed
+          // admission, and a later one will wait for this build to finish.
+          entry.context = nil
+          if case .starting = entry.phase {
+            context.beginClosing()
+          }
+
           await context.waitForAll()
           try? await instance?.shutdown()
           context.finishClosing()
@@ -369,7 +375,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       if isCurrentBuild(task, of: entry) {
         entry.work = nil
         entry.phase = .failed(error)
-        entry.context = nil
       }
       throw error
     }
@@ -410,7 +415,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       case .success(let instance):
         resumePhase = .running(instance)
       case .failure(let error):
-        entry.context = nil
         resumePhase = .failed(error)
       }
     }

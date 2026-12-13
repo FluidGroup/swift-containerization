@@ -409,6 +409,46 @@ final class ContainerRuntimeTests {
     #expect(relaunched.entries.isEmpty)
   }
 
+  @Test(arguments: [true, false])
+  func failedStartAndRetirementCloseTheContextOnce(retireFirst: Bool) async throws {
+    let runtime = makeRuntime()
+    Session.holdsStart = retireFirst
+    var pendingShutdown: CheckedContinuation<Void, Never>?
+    var failedContext: ContainerContext<Session.Configuration>?
+    Session.onShutdown = { session in
+      failedContext = session.context
+      #expect(session.context.phase == .closing)
+      if !retireFirst {
+        await withCheckedContinuation { pendingShutdown = $0 }
+      }
+    }
+
+    let creation = Task {
+      try await runtime.create(.init(environment: "production", failsToBuild: true))
+    }
+    while Session.pendingStart == nil && pendingShutdown == nil {
+      await Task.yield()
+    }
+
+    let entry = try #require(runtime.entries.first)
+    let retirement = Task {
+      try await runtime.retire(entry.id)
+    }
+    while !isRetiring(entry.phase) {
+      await Task.yield()
+    }
+    Session.pendingStart?.resume()
+    pendingShutdown?.resume()
+
+    await #expect(throws: Session.BuildFailure.self) {
+      try await creation.value
+    }
+    try await retirement.value
+    #expect(Session.shutdowns == 1)
+    #expect(failedContext?.phase == .closed)
+    #expect(runtime.entries.isEmpty)
+  }
+
   @Test
   func failedRetirementDuringCreationKeepsTheCompletedBuildRestorable() async throws {
     let runtime = makeRuntime()

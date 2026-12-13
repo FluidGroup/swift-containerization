@@ -82,21 +82,24 @@ public final class ContainerContext<Configuration: Sendable> {
   }
 
   func beginClosing() {
-    // A failed build and a concurrent retirement can both begin cleanup.
     guard phase == .active else {
+      assertionFailure("Only an active context can begin closing.")
       return
     }
+
     phase = .closing
     taskManager.cancelAll()
   }
 
   func cancelClosing() {
-    precondition(phase == .closing)
+    assert(phase == .closing)
+
     phase = .active
   }
 
   func finishClosing() {
-    precondition(phase == .closing)
+    assert(phase == .closing)
+
     phase = .closed
   }
 
