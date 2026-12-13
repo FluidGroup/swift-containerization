@@ -89,10 +89,23 @@ private struct SessionView: View {
         StatusForm(title: "Failed to start", detail: String(describing: error), showsProgress: false)
       case .retiring:
         StatusForm(title: "Closing", detail: nil, showsProgress: true)
+      case .shutdownFailed(let error):
+        ContentUnavailableView {
+          Label("Shutdown failed", systemImage: "exclamationmark.triangle")
+        } description: {
+          Text(error.localizedDescription)
+        } actions: {
+          ContainerActions(runtime: runtime, entry: entry, selectedID: $selectedID)
+        }
       }
     }
     .task {
-      _ = try? await runtime.instance(for: entry.id)
+      switch entry.phase {
+      case .idle, .failed:
+        _ = try? await runtime.instance(for: entry.id)
+      case .starting, .running, .retiring, .shutdownFailed:
+        break
+      }
     }
   }
 
@@ -153,6 +166,7 @@ private struct SessionDetailView: View {
     let id = entry.id
     Task { [alerts] in
       do {
+        try context.saveChanges()
         let replacement = try await runtime.replace(id)
         if selectedID == id.rawValue {
           selectedID = replacement.id.rawValue
