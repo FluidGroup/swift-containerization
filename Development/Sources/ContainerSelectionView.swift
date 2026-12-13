@@ -80,21 +80,28 @@ struct ContainerActions: View {
   @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
 
   var body: some View {
-    if supportsMultipleWindows {
-      Button("Open in New Window", systemImage: "macwindow.badge.plus") {
-        openWindow(value: entry.id.rawValue)
-      }
-    }
-    Button("End Container", systemImage: "trash", role: .destructive) {
-      Task { [alerts] in
-        do {
-          try await runtime.retire(entry.id)
-          if selectedID == entry.id.rawValue {
-            selectedID = nil
-          }
-        } catch {
-          alerts.show(error)
+    if case .shutdownFailed = entry.phase {
+      Button("Retry Shutdown", systemImage: "arrow.clockwise", action: retire)
+    } else {
+      if supportsMultipleWindows {
+        Button("Open in New Window", systemImage: "macwindow.badge.plus") {
+          openWindow(value: entry.id.rawValue)
         }
+      }
+      Button("End Container", systemImage: "trash", role: .destructive, action: retire)
+    }
+  }
+
+  private func retire() {
+    Task { [alerts] in
+      do {
+        try entry.instance?.saveChanges()
+        try await runtime.retire(entry.id)
+        if selectedID == entry.id.rawValue {
+          selectedID = nil
+        }
+      } catch {
+        alerts.show(error)
       }
     }
   }
@@ -139,6 +146,8 @@ private struct SessionRow: View {
       "Failed"
     case .retiring:
       "Closing"
+    case .shutdownFailed:
+      "Shutdown failed"
     }
   }
 

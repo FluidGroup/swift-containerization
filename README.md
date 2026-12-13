@@ -4,7 +4,7 @@ Run several copies of an app's body side by side, each with its own configuratio
 
 `ContainerRuntime` builds an app-defined instance for each container, shares it across scenes, and owns its work. Use `containerContext.directory` for files and `containerContext.defaults` for settings. The suite name is `containerContext.resourceName`, formatted as `<namespace>+<container ID>`.
 
-Retirement stops the work and hides the container. At the next launch, `bootstrap()` clears the settings and removes the directory for each container marked for removal. Your app handles storage outside the directory and defaults suite, including Keychain items.
+Retirement stops the work and removes the entry once shutdown succeeds. At the next launch, `bootstrap()` clears the settings and removes the directory for each container marked for removal. Your app handles storage outside the directory and defaults suite, including Keychain items.
 
 Work started with `containerContext.task` runs on [swift-concurrency-task-manager](https://github.com/VergeGroup/swift-concurrency-task-manager). Pass `key` and `mode` to control overlapping work, such as `task(key: "refresh", mode: .dropIfBusy)`. Retirement cancels all of it and waits for it to finish.
 
@@ -28,14 +28,18 @@ final class SessionUIContext: ContainerInstance {
     self.services = services
   }
 
-  /// Runs before the session is shown. Throwing fails the start, and the runtime calls `shutdown()`.
+  /// Runs before the session is shown. A failed start skips `shutdown()`.
   func start() async throws {
     try await services.restoreAccount()
   }
 
-  /// Throwing keeps this session available for a retry.
-  func shutdown() async throws {
+  func saveChanges() async throws {
     try await services.saveChanges()
+  }
+
+  /// Retirement has already been committed. This may run more than once.
+  func shutdown() async throws {
+    try await services.eraseCredentialsIfPresent()
   }
 
 }
@@ -68,28 +72,49 @@ let runtime = ContainerRuntime(
   SessionUIContext(services: SessionServices(containerContext: context))
 }
 
-try await runtime.bootstrap()  // at launch
+try await runtime.bootstrap { id in
+  try await credentials.eraseIfPresent(for: id)
+}
 let entry = try await runtime.create(.init(environment: .production))
 let session = try await runtime.instance(for: entry.id)  // the shared instance, from any scene
+try await session.saveChanges()                          // stop here if saving fails
 let next = try await runtime.replace(entry.id)           // logout
 try await runtime.retire(next.id)                        // remove for good
 ```
 
 The closure passed to `ContainerRuntime` builds every instance: for a new container, for one restored after a relaunch, and for a replacement. Capture what all containers share in it. `Entry.configuration` is readable before the instance is built. A stored container whose configuration no longer decodes stays on disk, and `bootstrap()` reports it as unreadable. A runtime holds one instance type; use another runtime, with its own namespace and directory, for another kind.
 
-## Saving before retirement
+## Retirement and retry
 
-Call `retire(_:)` or `replace(_:)` from outside the container's own tasks. The runtime stops accepting work, cancels those tasks, and waits for them to finish before calling `shutdown()`. Only after shutdown succeeds does it mark the directory for removal. Replacement then creates a fresh container.
+Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside the container’s own tasks. The runtime closes admission, cancels those tasks, waits for them to finish, then writes the removal marker. Only then does it call `shutdown()` on a running instance.
 
-Observe `containerContext.phase` to follow a shutdown attempt. It moves from `.active` to `.closing` and reaches `.closed` once retirement succeeds. If saving or marking fails, the caller receives the error and the same context returns to `.active`. Keep `shutdown()` safe to retry and defer irreversible cleanup until retirement succeeds. Restart any cancelled work your app still needs.
+| Outcome | `ContainerContext.phase` | What the app can do |
+| --- | --- | --- |
+| Cancelled before marking, or the marker write failed | `.active` for a running instance | Continue using the same instance and restart any cancelled work it needs. |
+| `shutdown()` threw, including `CancellationError` | `.shutdownFailed` | Retry `retire(_:)` or `replace(_:)`. Only `shutdown()` runs again on the same instance. |
+| `shutdown()` returned successfully | `.closed` | The entry is gone. A successful `replace(_:)` returns a fresh entry. |
 
-A failed build permanently closes its context. Retrying startup on the same entry creates a fresh context.
+The context is `.closing` during each attempt. Concurrent calls to `retire(_:)` share one attempt. Cancelling the initiating task cancels that attempt, but once marked the container can never reopen.
 
-Concurrent calls to `retire(_:)` share one attempt. Cancelling the initiating task cancels that attempt before it commits. A failed `start()` also triggers cleanup with `shutdown()`, but the original start error takes precedence.
+After a shutdown failure, `entry.phase` is `.shutdownFailed(error)`. The runtime keeps the entry for retry, `entry.instance` is `nil`, and `instance(for:)` throws `ContainerRuntimeError.shutdownFailed`. The context rejects `task` and `ifActive`. The next launch skips restoration and processes the removal marker without rebuilding the instance.
+
+A failed `start()` closes its context and drains its tasks without calling `shutdown()`. Unwind any other partial setup before throwing. The runtime discards a new container. A restored entry stays available for another build with a fresh context.
+
+## Cleaning up app-owned storage
+
+For credentials, erase them in `shutdown()` and pass the same idempotent cleanup to `bootstrap(beforeRemoving:)` on every launch. This also covers an interruption between marking and shutdown. The closure runs before the runtime clears each marked container’s UserDefaults suite and deletes its directory. Apps with no external storage can call `bootstrap()`.
+
+If the closure throws, the runtime keeps the container marked with its settings and files intact. The returned `BootstrapReport.removalFailures[id]` contains the error. Bootstrap continues processing other containers and skips restoration of the failed container.
+
+Make cleanup safe to repeat. An unfinished creation may never have saved credentials, and a previous attempt may have erased them before file deletion failed. The closure receives the ID even when the configuration is unreadable. Containers used by this runtime wait for the next launch.
+
+The runtime clears the keys and values with [`removePersistentDomain(forName:)`](https://developer.apple.com/documentation/foundation/userdefaults/removepersistentdomain%28forname%3A%29). The OS manages the [UserDefaults files](https://developer.apple.com/documentation/foundation/userdefaults) and may keep an empty preferences file.
+
+If deletion stops midway, the removal marker stays in place until the other files are gone. If the app exits after deleting the marker, `bootstrap()` removes the empty UUID directory on the next launch. An unmarked directory with data and missing metadata stays on disk and appears in `BootstrapReport.unreadable`.
 
 ## Upgrading from 0.1.0
 
-Existing nonthrowing `shutdown()` implementations still conform. Code that calls the protocol method directly now needs `try`.
+Existing nonthrowing `shutdown()` implementations still conform. Code that calls the protocol method directly now needs `try`. Move any saves that can abort retirement out of `shutdown()` and into the caller. Handle `.shutdownFailed` in exhaustive switches over `Entry.Phase`, `ContainerContext.Phase` and `ContainerRuntimeError`.
 
 Remove the `keychainAccessGroup` argument and any reads of `BootstrapReport.orphanFailures`. The runtime no longer scans for orphaned preferences or accesses the Keychain. If you relied on automatic credential removal, handle it in your app, including credentials left by earlier versions.
 

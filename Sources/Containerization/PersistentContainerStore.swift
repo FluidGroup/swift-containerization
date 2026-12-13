@@ -117,7 +117,8 @@ struct PersistentContainerStore: Sendable {
   func markAsRemoval(_ id: ContainerID) throws {
     switch try entry(for: id) {
     case .container:
-      try Data().write(to: removalMarker(for: id))
+      // A failed write must not leave a marker when the runtime reopens the context.
+      try Data().write(to: removalMarker(for: id), options: .atomic)
     case .markedContainer:
       break
     case .missing:
@@ -158,7 +159,7 @@ struct PersistentContainerStore: Sendable {
     return failures
   }
 
-  /// Deletes the marker last, so an interrupted removal stays marked and resumes on the next call.
+  /// Retain the marker until all payload files are gone. Bootstrap can remove an empty parent.
   private func deleteMarkedContainer(_ id: ContainerID) throws {
     let directory = directory(for: id)
 

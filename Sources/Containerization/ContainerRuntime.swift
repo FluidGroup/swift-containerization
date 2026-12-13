@@ -15,15 +15,17 @@ public protocol ContainerInstance: AnyObject, Sendable {
   /// Begins the instance's work, such as restoring a signed-in account. The instance becomes
   /// `running` only after it returns.
   ///
-  /// A failed start triggers best-effort shutdown. The caller receives the original start error.
-  /// A new container is discarded. A restored one stays available for another build.
+  /// On failure the runtime cancels and drains context tasks without calling `shutdown()`.
+  /// Clean up any other partial setup before throwing. A new container is discarded.
+  /// A restored one stays available for another build.
   func start() async throws
 
-  /// Saves the instance's work after the runtime closes admission, cancels context tasks,
-  /// and waits for them to finish. Throw to stop retirement, for example if saving fails.
+  /// Cleans up a started instance after its tasks finish and the runtime marks it for removal.
+  /// Perform any saves that must be able to stop retirement before calling `retire` or `replace`.
   ///
-  /// Keep the instance usable until retirement succeeds. Writing the removal marker can still
-  /// fail after this method returns, and a retry calls this method again.
+  /// Throwing leaves the container unavailable. Retrying retirement calls this method again on
+  /// the same instance, so cleanup must be safe to repeat. After a relaunch only the cleanup
+  /// passed to `bootstrap(beforeRemoving:)` runs.
   func shutdown() async throws
 
 }
@@ -41,6 +43,7 @@ extension ContainerInstance {
 public enum ContainerRuntimeError: Swift.Error {
   case notFound(ContainerID)
   case retiring(ContainerID)
+  case shutdownFailed(ContainerID)
 }
 
 /**
@@ -83,6 +86,8 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       case running(Instance)
       case failed(any Swift.Error)
       case retiring
+      /// Retirement is committed. Retry with `retire` or `replace`.
+      case shutdownFailed(any Swift.Error)
     }
 
     /// The container's identity, shared with its directory and its `ContainerContext`.
@@ -99,6 +104,8 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     @ObservationIgnored fileprivate var context: ContainerContext<Configuration>?
     /// The build or the retirement in flight, or `nil` when neither runs. Never both, because retirement takes over a build.
     @ObservationIgnored fileprivate var work: Work?
+    /// Kept private after marking so only retirement can use the instance again.
+    @ObservationIgnored fileprivate var pendingShutdown: Instance?
 
     fileprivate init(
       id: ContainerID,
@@ -129,7 +136,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   }
 
   public struct BootstrapReport {
-    /// Retired containers whose storage could not be erased; they stay marked for the next launch.
+    /// Errors from app cleanup or storage removal. Failed removals stay marked for the next launch.
     public let removalFailures: [ContainerID: any Swift.Error]
     /// Containers kept on disk whose configuration could not be read. They are not restored.
     public let unreadable: [ContainerID: any Swift.Error]
@@ -185,14 +192,32 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   ///
   /// Clears the defaults and directories of retired containers and unfinished creations.
   /// Containers used in this launch wait for the next one. Instances are built on demand.
+  /// Use `bootstrap(beforeRemoving:)` if the app owns additional storage.
   @discardableResult
   public func bootstrap() async throws -> BootstrapReport {
+    try await bootstrap(beforeRemoving: { _ in })
+  }
+
+  /// Loads retained containers and lets the app clean up storage for each pending removal.
+  ///
+  /// At every launch, pass an idempotent operation that can handle an unfinished creation
+  /// or a retry after a partial deletion. It receives the ID even if the configuration is
+  /// unreadable. Containers used by this runtime are excluded.
+  ///
+  /// The runtime awaits `beforeRemoving` before clearing the defaults and deleting the
+  /// directory. If it throws, both remain intact and the container stays marked. Bootstrap
+  /// records the error in `BootstrapReport.removalFailures` and continues with the other IDs.
+  @discardableResult
+  public func bootstrap(
+    beforeRemoving: @Sendable (ContainerID) async throws -> Void
+  ) async throws -> BootstrapReport {
     for id in try store.list()
     where !usedIDs.contains(id) && FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
       try store.markAsRemoval(id)
     }
 
     let removalFailures = try await store.removeMarkedContainers(except: usedIDs) { id in
+      try await beforeRemoving(id)
       let name = self.resourceName(for: id)
       UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
     }
@@ -207,6 +232,13 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
           .init(id: id, configuration: metadata.configuration, createdAt: metadata.createdAt)
         )
       } catch {
+        // A crash can leave just the directory before the first marker is written
+        // or after the last marker is deleted. Only rmdir can safely require emptiness.
+        if (error as? CocoaError)?.code == .fileReadNoSuchFile,
+          UUID(uuidString: id.rawValue)?.uuidString == id.rawValue,
+          rmdir(containerDirectory(for: id).path) == 0 {
+          continue
+        }
         unreadable[id] = error
       }
     }
@@ -225,12 +257,12 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     let createdAt = Date()
 
     do {
+      try Data().write(to: preparingMarker(for: location.id))
       try FileManager.default.createDirectory(
         at: dataDirectory(for: location.id),
         withIntermediateDirectories: false,
         attributes: [.posixPermissions: 0o700]
       )
-      try Data().write(to: preparingMarker(for: location.id))
       try JSONEncoder()
         .encode(Metadata(createdAt: createdAt, configuration: configuration))
         .write(to: metadataURL(for: location.id), options: .atomic)
@@ -247,7 +279,8 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   }
 
   /// Returns the container's instance, building it on first use. Concurrent callers share one build,
-  /// and a failed build is retried by the next call.
+  /// and a failed build is retried by the next call. An instance whose shutdown failed
+  /// stays unavailable and throws `ContainerRuntimeError.shutdownFailed`.
   public func instance(for id: ContainerID) async throws -> Instance {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
@@ -259,11 +292,14 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
    Ends a container for good. Its storage is erased by `bootstrap()` at the next launch.
 
    1. Closes admission, cancels context tasks, and waits for them to finish.
-   2. Calls `shutdown()` on the instance, if one is running.
-   3. Marks the container for removal and removes it from `entries`.
+   2. Marks the container for removal. Until this succeeds, a failure reopens the context.
+   3. Calls `shutdown()` on the running instance and removes the entry on success.
 
-   If shutdown or marking fails, the same running instance accepts work again. Concurrent
-   callers share the result. Cancelling the initiating task cancels the shared attempt.
+   If shutdown throws, the entry stays in `.shutdownFailed` and rejects work. Call this
+   method again to retry shutdown on the same instance. The next launch skips restoration.
+
+   Concurrent callers share one attempt. Cancelling the initiating task cancels that attempt.
+   Once marked, cancellation cannot undo retirement.
    Call this from outside the context's own tasks, since it waits for those tasks to finish.
    Retiring an unknown container does nothing.
    */
@@ -317,6 +353,8 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       return instance
     case .retiring:
       throw ContainerRuntimeError.retiring(entry.id)
+    case .shutdownFailed:
+      throw ContainerRuntimeError.shutdownFailed(entry.id)
     case .idle, .starting, .failed:
       break
     }
@@ -334,18 +372,16 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       entry.context = context
       entry.phase = .starting
       task = Task {
-        var instance: Instance?
         do {
-          let built = try makeInstance(context)
-          instance = built
-          try await built.start()
+          let instance = try makeInstance(context)
+          try await instance.start()
 
           if creating {
             // Bootstrap discards directories with a preparing marker. Clear it here so
-            // a concurrent retirement that fails leaves the new container restorable.
+            // a cancelled retirement before marking leaves the new container restorable.
             try FileManager.default.removeItem(at: preparingMarker(for: entry.id))
           }
-          return built
+          return instance
         } catch {
           // The failed build owns cleanup. A retirement already in progress closed
           // admission, and a later one will wait for this build to finish.
@@ -355,7 +391,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
           }
 
           await context.waitForAll()
-          try? await instance?.shutdown()
           context.finishClosing()
 
           if creating {
@@ -398,8 +433,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     return current == task
   }
 
-  /// A build taken over by retirement finishes here. On failure, restore its actual result
-  /// so the entry never goes back to `starting` without a build in flight.
   private func performRetirement(
     of entry: Entry,
     previous: Entry.Phase,
@@ -409,6 +442,32 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       entry.work = nil
     }
 
+    if entry.pendingShutdown == nil {
+      try await commitRetirement(of: entry, previous: previous, build: build)
+    }
+
+    if let instance = entry.pendingShutdown {
+      do {
+        try await instance.shutdown()
+      } catch {
+        entry.context?.failShutdown()
+        entry.phase = .shutdownFailed(error)
+        throw error
+      }
+      entry.pendingShutdown = nil
+    }
+
+    entry.context?.finishClosing()
+    entries.removeAll { $0 === entry }
+  }
+
+  /// Only this step can reopen the context. If retirement took over a build, restore
+  /// its actual result so the entry never goes back to starting without a build.
+  private func commitRetirement(
+    of entry: Entry,
+    previous: Entry.Phase,
+    build: Task<Instance, any Swift.Error>?
+  ) async throws {
     var resumePhase = previous
     if let build {
       switch await build.result {
@@ -423,10 +482,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
 
     do {
       try Task.checkCancellation()
-      if case .running(let instance) = resumePhase {
-        try await instance.shutdown()
-        try Task.checkCancellation()
-      }
       try store.markAsRemoval(entry.id)
     } catch {
       entry.context?.cancelClosing()
@@ -434,8 +489,9 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       throw error
     }
 
-    entry.context?.finishClosing()
-    entries.removeAll { $0 === entry }
+    if case .running(let instance) = resumePhase {
+      entry.pendingShutdown = instance
+    }
   }
 
   private nonisolated func resourceName(for id: ContainerID) -> String {

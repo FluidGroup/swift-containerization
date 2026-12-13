@@ -60,10 +60,14 @@ final class SessionUIContext: ContainerInstance {
     }
   }
 
-  func shutdown() async throws {
+  func saveChanges() throws {
     if modelContainer.mainContext.hasChanges {
       try modelContainer.mainContext.save()
     }
+  }
+
+  func shutdown() async throws {
+    services.account = nil
   }
 
   func increment() {

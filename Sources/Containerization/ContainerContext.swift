@@ -15,6 +15,8 @@ public final class ContainerContext<Configuration: Sendable> {
     case active
     /// Rejects new work while existing tasks drain and the instance shuts down.
     case closing
+    /// Retirement is committed. Only shutdown can be retried.
+    case shutdownFailed
     /// Permanently rejects work after retirement or a failed build.
     case closed
   }
@@ -82,19 +84,27 @@ public final class ContainerContext<Configuration: Sendable> {
   }
 
   func beginClosing() {
-    guard phase == .active else {
-      assertionFailure("Only an active context can begin closing.")
-      return
+    switch phase {
+    case .active:
+      phase = .closing
+      taskManager.cancelAll()
+    case .shutdownFailed:
+      phase = .closing
+    case .closing, .closed:
+      assertionFailure("Closing requires an active context or a failed shutdown.")
     }
-
-    phase = .closing
-    taskManager.cancelAll()
   }
 
   func cancelClosing() {
     assert(phase == .closing)
 
     phase = .active
+  }
+
+  func failShutdown() {
+    assert(phase == .closing)
+
+    phase = .shutdownFailed
   }
 
   func finishClosing() {
