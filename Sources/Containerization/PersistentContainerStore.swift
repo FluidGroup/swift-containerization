@@ -129,8 +129,8 @@ struct PersistentContainerStore: Sendable {
 
   /// Deletes every container marked for removal. Call it at launch; it runs off the caller's actor.
   ///
-  /// `beforeRemoving` runs first for each container, so data kept outside its directory
-  /// (preferences, Keychain items) can be erased. When it throws, the container stays marked.
+  /// `beforeRemoving` runs before each deletion so the runtime can clear the container's
+  /// preferences. If it throws, the container stays marked.
   ///
   /// Marked containers in `except` are left for a later call.
   ///

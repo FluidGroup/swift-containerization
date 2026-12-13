@@ -1,8 +1,10 @@
 # swift-containerization
 
-Run several copies of an app's body side by side, each with its own configuration and storage, and end any of them cleanly. Logging out replaces the whole container, so the next login starts from nothing the previous one left behind.
+Run several copies of an app's body side by side, each with its own configuration and storage. Logging out replaces the whole container, so the next login gets a fresh directory and UserDefaults suite.
 
-`ContainerRuntime` gives each container a private directory, builds an app-defined instance for it, shares that instance across scenes, and owns its work. Retirement stops the work and hides the container; `bootstrap()` at the next launch erases its directory, preferences domain, and Keychain items. Erase in `shutdown()` whatever must not stay on the device until then. Store Keychain items as generic passwords whose service is `containerContext.resourceName`.
+`ContainerRuntime` builds an app-defined instance for each container, shares it across scenes, and owns its work. Use `containerContext.directory` for files and `containerContext.defaults` for settings. The suite name is `containerContext.resourceName`, formatted as `<namespace>+<container ID>`.
+
+Retirement stops the work and hides the container. At the next launch, `bootstrap()` clears the settings and removes the directory for each container marked for removal. Your app handles storage outside the directory and defaults suite, including Keychain items.
 
 Work started with `containerContext.task` runs on [swift-concurrency-task-manager](https://github.com/VergeGroup/swift-concurrency-task-manager). Pass `key` and `mode` to control overlapping work, such as `task(key: "refresh", mode: .dropIfBusy)`. Retirement cancels all of it and waits for it to finish.
 
@@ -69,6 +71,10 @@ try await runtime.retire(next.id)                        // remove for good
 ```
 
 The closure passed to `ContainerRuntime` builds every instance: for a new container, for one restored after a relaunch, and for a replacement. Capture what all containers share in it. `Entry.configuration` is readable before the instance is built. A stored container whose configuration no longer decodes stays on disk, and `bootstrap()` reports it as unreadable. A runtime holds one instance type; use another runtime, with its own namespace and directory, for another kind.
+
+## Upgrading from 0.1.0
+
+Remove the `keychainAccessGroup` argument and any reads of `BootstrapReport.orphanFailures`. The runtime no longer scans for orphaned preferences or accesses the Keychain. If you relied on automatic credential removal, handle it in your app, including credentials left by earlier versions.
 
 ## Demo
 

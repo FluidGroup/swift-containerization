@@ -44,7 +44,7 @@ struct ContainerSelectionView: View {
       } header: {
         Text("New Container")
       } footer: {
-        Text("Each container has its own directory, SwiftData store, UserDefaults, and Keychain items. Sign in after opening it.")
+        Text("Each container has its own directory, SwiftData store, and UserDefaults suite. Sign in after opening it.")
       }
     }
     .listStyle(.sidebar)
