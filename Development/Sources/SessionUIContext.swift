@@ -1,6 +1,16 @@
 import Containerization
 import Foundation
 import Observation
+import SwiftData
+
+@Model
+final class SessionCheckIn {
+  var date: Date
+
+  init(date: Date) {
+    self.date = date
+  }
+}
 
 enum DemoEnvironment: String, Codable, CaseIterable {
   case production
@@ -26,6 +36,8 @@ final class SessionUIContext: ContainerInstance {
   }
 
   private let services: SessionServices
+
+  var modelContainer: ModelContainer { services.modelContainer }
 
   private(set) var authentication: Authentication
   private(set) var count: Int
@@ -77,8 +89,15 @@ final class SessionServices {
 
   private let containerContext: ContainerContext<SessionUIContext.Configuration>
 
-  init(containerContext: ContainerContext<SessionUIContext.Configuration>) {
+  let modelContainer: ModelContainer
+
+  init(containerContext: ContainerContext<SessionUIContext.Configuration>) throws {
     self.containerContext = containerContext
+    let store = ModelConfiguration(
+      url: containerContext.directory.appending(path: "check-ins.store"),
+      cloudKitDatabase: .none
+    )
+    self.modelContainer = try ModelContainer(for: SessionCheckIn.self, configurations: store)
   }
 
   var count: Int {

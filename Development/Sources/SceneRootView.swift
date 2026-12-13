@@ -1,4 +1,5 @@
 import Containerization
+import SwiftData
 import SwiftUI
 
 /// One window. Its selection is the window's own value, so each iPad or Mac window can show a different container.
@@ -95,6 +96,7 @@ private struct SessionView: View {
         StatusForm(title: "Starting", detail: nil, showsProgress: true)
       case .running(let context):
         SessionDetailView(runtime: runtime, entry: entry, context: context, selectedID: $selectedID)
+          .modelContainer(context.modelContainer)
       case .failed(let error):
         StatusForm(title: "Failed to start", detail: String(describing: error), showsProgress: false)
       case .retiring:
@@ -150,6 +152,8 @@ private struct SessionDetailView: View {
         }
         TextField("Memo (file)", text: $context.memo, axis: .vertical)
       }
+
+      CheckInsSection()
     }
     .formStyle(.grouped)
     .navigationTitle(entry.configuration.environment.rawValue.capitalized)
@@ -162,6 +166,35 @@ private struct SessionDetailView: View {
       let replacement = try await runtime.replace(id)
       if selectedID == id.rawValue {
         selectedID = replacement.id.rawValue
+      }
+    }
+  }
+
+}
+
+private struct CheckInsSection: View {
+
+  @Environment(\.modelContext) private var modelContext
+  @Query(sort: \SessionCheckIn.date, order: .reverse) private var checkIns: [SessionCheckIn]
+  @State private var saveError: String?
+
+  var body: some View {
+    Section("Check-ins (SwiftData)") {
+      Button("Check In Now") {
+        modelContext.insert(SessionCheckIn(date: .now))
+        do {
+          try modelContext.save()
+          saveError = nil
+        } catch {
+          modelContext.rollback()
+          saveError = error.localizedDescription
+        }
+      }
+      if let saveError {
+        Text("Couldn’t save check-in: \(saveError)")
+      }
+      ForEach(checkIns) { checkIn in
+        Text(checkIn.date.formatted(date: .abbreviated, time: .standard))
       }
     }
   }

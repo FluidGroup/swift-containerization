@@ -74,6 +74,8 @@ The closure passed to `ContainerRuntime` builds every instance: for a new contai
 
 `Development/` holds an iPhone, iPad, and Mac app. A window with nothing selected shows the container picker: open or end a saved container, or create one for an environment. The toolbar menu switches containers or returns to the picker, and each window can show a different container.
 
+Use **Check In Now** to save a timestamp in the selected container’s SwiftData store. Switch containers to see their separate histories, or reopen a saved container to see its previous check-ins.
+
 ```bash
 cd Development && mise x -- tuist generate
 ```
