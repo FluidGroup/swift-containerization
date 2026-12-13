@@ -131,7 +131,7 @@ final class SessionServices {
   func signIn(as account: String) async throws {
     let task = containerContext.task(key: "signIn", mode: .dropCurrent) { [self] in
       try await authenticate()
-      guard containerContext.isActive else {
+      guard containerContext.phase == .active else {
         throw CancellationError()
       }
       self.account = account

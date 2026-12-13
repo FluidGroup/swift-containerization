@@ -88,7 +88,6 @@ final class ContainerRuntimeTests {
     let session = try await build.value
     #expect(entry.instance === session)
     #expect(session.context.phase == .active)
-    #expect(session.context.isActive)
     #expect(Session.events == ["init", "start"])
 
     try await runtime.retire(id)
@@ -96,7 +95,6 @@ final class ContainerRuntimeTests {
     #expect(Session.events == ["init", "start", "shutdown"])
     #expect(isRetiring(entry.phase))
     #expect(session.context.phase == .closed)
-    #expect(!session.context.isActive)
     #expect(runtime.entries.isEmpty)
   }
 
@@ -139,7 +137,6 @@ final class ContainerRuntimeTests {
     Session.onShutdown = { session in
       failedContext = session.context
       #expect(session.context.phase == .closing)
-      #expect(!session.context.isActive)
       throw Session.SaveFailure()
     }
 
@@ -210,7 +207,7 @@ final class ContainerRuntimeTests {
 
     #expect(await probe.isFinished)
     #expect(session.didShutdown)
-    #expect(!context.isActive)
+    #expect(context.phase == .closed)
     #expect(context.ifActive { true } == nil)
     #expect(context.task {} == nil)
     #expect(runtime.entries.isEmpty)
@@ -241,7 +238,7 @@ final class ContainerRuntimeTests {
     Session.onShutdown = { closing in
       #expect(await probe.isFinished)
       #expect(closing.context.phase == .closing)
-      #expect(!closing.context.isActive)
+      #expect(closing.context.ifActive { true } == nil)
       #expect(closing.context.task {} == nil)
       throw Session.SaveFailure()
     }
@@ -254,7 +251,6 @@ final class ContainerRuntimeTests {
     #expect(runtime.entry(for: context.id)?.instance === session)
     #expect(try await runtime.instance(for: context.id) === session)
     #expect(context.phase == .active)
-    #expect(context.isActive)
     #expect(context.ifActive { true } == true)
     let work = try #require(context.task { 42 })
     #expect(try await work.value == 42)
@@ -271,7 +267,6 @@ final class ContainerRuntimeTests {
     #expect(replacement.id != context.id)
     #expect(runtime.entries.map(\.id) == [replacement.id])
     #expect(context.phase == .closed)
-    #expect(!context.isActive)
     #expect(Session.shutdowns == 2)
   }
 
@@ -308,7 +303,6 @@ final class ContainerRuntimeTests {
     #expect(Session.shutdowns == 1)
     #expect(runtime.entry(for: id)?.instance === session)
     #expect(session.context.phase == .active)
-    #expect(session.context.isActive)
     #expect(try PersistentContainerStore(rootDirectory: root).list() == [id])
   }
 
@@ -325,7 +319,6 @@ final class ContainerRuntimeTests {
     }
 
     #expect(context.phase == .active)
-    #expect(context.isActive)
     #expect(runtime.entry(for: context.id)?.instance === session)
     try FileManager.default.removeItem(at: marker)
     try await runtime.retire(context.id)
@@ -454,7 +447,7 @@ final class ContainerRuntimeTests {
 
     let session = try #require(entry.instance)
     #expect(try await runtime.instance(for: entry.id) === session)
-    #expect(session.context.isActive)
+    #expect(session.context.phase == .active)
     #expect(Session.builds == 1)
     let relaunched = makeRuntime()
     try await relaunched.bootstrap()

@@ -83,7 +83,7 @@ Call `retire(_:)` or `replace(_:)` from outside the container's own tasks. The r
 
 Observe `containerContext.phase` to follow a shutdown attempt. It moves from `.active` to `.closing` and reaches `.closed` once retirement succeeds. If saving or marking fails, the caller receives the error and the same context returns to `.active`. Keep `shutdown()` safe to retry and defer irreversible cleanup until retirement succeeds. Restart any cancelled work your app still needs.
 
-`containerContext.isActive` is shorthand for `phase == .active`. A failed build permanently closes its context. Retrying startup on the same entry creates a fresh context.
+A failed build permanently closes its context. Retrying startup on the same entry creates a fresh context.
 
 Concurrent calls to `retire(_:)` share one attempt. Cancelling the initiating task cancels that attempt before it commits. A failed `start()` also triggers cleanup with `shutdown()`, but the original start error takes precedence.
 
