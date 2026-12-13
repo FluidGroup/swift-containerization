@@ -131,6 +131,23 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func failedStartPreservesTheOriginalErrorWhenCleanupThrows() async throws {
+    let runtime = makeRuntime()
+    Session.onShutdown = { session in
+      #expect(!session.context.isActive)
+      throw Session.SaveFailure()
+    }
+
+    await #expect(throws: Session.BuildFailure.self) {
+      try await runtime.create(.init(environment: "production", failsToBuild: true))
+    }
+
+    #expect(Session.shutdowns == 1)
+    #expect(runtime.entries.isEmpty)
+    #expect(try PersistentContainerStore(rootDirectory: root).list().isEmpty)
+  }
+
+  @Test
   func bootstrapDiscardsAnUnfinishedCreation() async throws {
     let session = try await create(.init(environment: "production"), in: makeRuntime())
     let container = session.context.directory.deletingLastPathComponent()
@@ -175,6 +192,109 @@ final class ContainerRuntimeTests {
     #expect(relaunched.entries.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: container.path))
     #expect(UserDefaults(suiteName: context.resourceName)?.object(forKey: "count") == nil)
+  }
+
+  @Test
+  func failedShutdownPreservesTheInstanceAndAllowsReplacementToRetry() async throws {
+    let runtime = makeRuntime()
+    let session = try await create(.init(environment: "staging"), in: runtime)
+    let context = session.context
+    let probe = WorkProbe()
+    context.defaults.set(7, forKey: "count")
+    context.task {
+      await probe.start()
+      try? await Task.sleep(for: .seconds(60))
+      await probe.finish()
+    }
+    await probe.waitUntilStarted()
+    Session.onShutdown = { closing in
+      #expect(await probe.isFinished)
+      #expect(!closing.context.isActive)
+      #expect(closing.context.task {} == nil)
+      throw Session.SaveFailure()
+    }
+
+    await #expect(throws: Session.SaveFailure.self) {
+      try await runtime.replace(context.id)
+    }
+
+    #expect(runtime.entries.map(\.id) == [context.id])
+    #expect(runtime.entry(for: context.id)?.instance === session)
+    #expect(try await runtime.instance(for: context.id) === session)
+    #expect(context.isActive)
+    #expect(context.ifActive { true } == true)
+    let work = try #require(context.task { 42 })
+    #expect(try await work.value == 42)
+    #expect(Session.builds == 1)
+
+    let relaunched = makeRuntime()
+    try await relaunched.bootstrap()
+    #expect(relaunched.entries.map(\.id) == [context.id])
+    #expect(context.defaults.integer(forKey: "count") == 7)
+    #expect(FileManager.default.fileExists(atPath: context.directory.path))
+
+    Session.onShutdown = nil
+    let replacement = try await runtime.replace(context.id)
+    #expect(replacement.id != context.id)
+    #expect(runtime.entries.map(\.id) == [replacement.id])
+    #expect(!context.isActive)
+    #expect(Session.shutdowns == 2)
+  }
+
+  @Test
+  func cancellingTheInitiatorAbortsTheSharedRetirement() async throws {
+    let runtime = makeRuntime()
+    let session = try await create(.init(environment: "production"), in: runtime)
+    let id = session.context.id
+    var pending: CheckedContinuation<Void, Never>?
+    Session.onShutdown = { _ in
+      await withCheckedContinuation { pending = $0 }
+      #expect(Task.isCancelled)
+    }
+
+    let first = Task {
+      try await runtime.retire(id)
+    }
+    while pending == nil {
+      await Task.yield()
+    }
+
+    // Resume on the main actor once this caller has joined the in-flight retirement.
+    Task {
+      first.cancel()
+      pending?.resume()
+    }
+    await #expect(throws: CancellationError.self) {
+      try await runtime.retire(id)
+    }
+    await #expect(throws: CancellationError.self) {
+      try await first.value
+    }
+
+    #expect(Session.shutdowns == 1)
+    #expect(runtime.entry(for: id)?.instance === session)
+    #expect(session.context.isActive)
+    #expect(try PersistentContainerStore(rootDirectory: root).list() == [id])
+  }
+
+  @Test
+  func failedMarkerWriteReopensTheSameContext() async throws {
+    let runtime = makeRuntime()
+    let session = try await create(.init(environment: "production"), in: runtime)
+    let context = session.context
+    let marker = context.directory.deletingLastPathComponent().appending(path: ".removal-marker")
+    try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+
+    await #expect(throws: CocoaError.self) {
+      try await runtime.retire(context.id)
+    }
+
+    #expect(context.isActive)
+    #expect(runtime.entry(for: context.id)?.instance === session)
+    try FileManager.default.removeItem(at: marker)
+    try await runtime.retire(context.id)
+    #expect(runtime.entries.isEmpty)
+    #expect(Session.shutdowns == 2)
   }
 
   @Test
@@ -258,6 +378,51 @@ final class ContainerRuntimeTests {
     #expect(Session.builds == 1)
     #expect(Session.shutdowns == 1)
     #expect(relaunched.entries.isEmpty)
+  }
+
+  @Test
+  func failedRetirementDuringCreationKeepsTheCompletedBuildRestorable() async throws {
+    let runtime = makeRuntime()
+    Session.holdsStart = true
+    var pending: CheckedContinuation<Void, Never>?
+    Session.onShutdown = { _ in
+      await withCheckedContinuation { pending = $0 }
+      throw Session.SaveFailure()
+    }
+
+    let creation = Task {
+      try await runtime.create(.init(environment: "production"))
+    }
+    while Session.pendingStart == nil {
+      await Task.yield()
+    }
+    let entry = try #require(runtime.entries.first)
+    let retirement = Task {
+      try await runtime.retire(entry.id)
+    }
+    while !isRetiring(entry.phase) {
+      await Task.yield()
+    }
+    Session.pendingStart?.resume()
+    while pending == nil {
+      await Task.yield()
+    }
+
+    await #expect(throws: ContainerRuntimeError.self) {
+      try await creation.value
+    }
+    pending?.resume()
+    await #expect(throws: Session.SaveFailure.self) {
+      try await retirement.value
+    }
+
+    let session = try #require(entry.instance)
+    #expect(try await runtime.instance(for: entry.id) === session)
+    #expect(session.context.isActive)
+    #expect(Session.builds == 1)
+    let relaunched = makeRuntime()
+    try await relaunched.bootstrap()
+    #expect(relaunched.entries.map(\.id) == [entry.id])
   }
 
   @Test
@@ -368,6 +533,9 @@ private final class Session: ContainerInstance {
   }
 
   struct BuildFailure: Error {}
+  struct SaveFailure: Error {}
+
+  static var onShutdown: (@MainActor (Session) async throws -> Void)?
 
   static var builds = 0
   static var shutdowns = 0
@@ -407,15 +575,17 @@ private final class Session: ContainerInstance {
   static func reset() {
     builds = 0
     shutdowns = 0
+    onShutdown = nil
     lastResourceName = nil
     events = []
     holdsStart = false
     pendingStart = nil
   }
 
-  func shutdown() async {
+  func shutdown() async throws {
     Self.events.append("shutdown")
     Self.shutdowns += 1
+    try await Self.onShutdown?(self)
     didShutdown = true
   }
 

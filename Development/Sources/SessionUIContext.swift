@@ -60,6 +60,12 @@ final class SessionUIContext: ContainerInstance {
     }
   }
 
+  func shutdown() async throws {
+    if modelContainer.mainContext.hasChanges {
+      try modelContainer.mainContext.save()
+    }
+  }
+
   func increment() {
     count += 1
     services.count = count

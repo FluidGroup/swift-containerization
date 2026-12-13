@@ -3,9 +3,9 @@ import Foundation
 
 /// What one container's instance runs on: its identity, configuration, storage, and work admission.
 ///
-/// The context stays fixed for the container's whole life. Once the runtime starts retiring the
-/// container, `isActive` turns false, `task(key:mode:_:)` admits nothing, and
-/// `ifActive(_:)` rejects late results.
+/// While the runtime tries to retire a container, `isActive` is false, `task(key:mode:_:)`
+/// admits nothing, and `ifActive(_:)` rejects late results. If retirement fails, the same
+/// context accepts work again. Cancelled tasks are not restarted.
 @MainActor
 public final class ContainerContext<Configuration: Sendable> {
 
@@ -46,7 +46,7 @@ public final class ContainerContext<Configuration: Sendable> {
   /// Starts work owned by this container. Retirement cancels it and waits for it to finish
   /// before retirement finishes. Work cancelled before it started never runs.
   ///
-  /// Returns `nil` without running `operation` once the container is retiring.
+  /// Returns `nil` without running `operation` while the context is inactive.
   ///
   /// - Parameters:
   ///   - key: Work with the same key runs one at a time. By default each call is independent.
@@ -73,10 +73,14 @@ public final class ContainerContext<Configuration: Sendable> {
 
   func close() {
     isActive = false
+    taskManager.cancelAll()
   }
 
-  func drain() async {
-    taskManager.cancelAll()
+  func reopen() {
+    isActive = true
+  }
+
+  func waitForAll() async {
     await taskManager.waitForAll()
   }
 

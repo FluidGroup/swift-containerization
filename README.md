@@ -33,6 +33,11 @@ final class SessionUIContext: ContainerInstance {
     try await services.restoreAccount()
   }
 
+  /// Throwing keeps this session available for a retry.
+  func shutdown() async throws {
+    try await services.saveChanges()
+  }
+
 }
 
 /// Built from the container's context, so its storage and work end with the container.
@@ -72,7 +77,17 @@ try await runtime.retire(next.id)                        // remove for good
 
 The closure passed to `ContainerRuntime` builds every instance: for a new container, for one restored after a relaunch, and for a replacement. Capture what all containers share in it. `Entry.configuration` is readable before the instance is built. A stored container whose configuration no longer decodes stays on disk, and `bootstrap()` reports it as unreadable. A runtime holds one instance type; use another runtime, with its own namespace and directory, for another kind.
 
+## Saving before retirement
+
+Call `retire(_:)` or `replace(_:)` from outside the container's own tasks. The runtime stops accepting work, cancels those tasks, and waits for them to finish before calling `shutdown()`. Only after shutdown succeeds does it mark the directory for removal. Replacement then creates a fresh container.
+
+If saving or marking fails, the error reaches the caller and the same instance accepts work again. The app can retry the operation. Keep `shutdown()` safe to retry and defer irreversible cleanup until retirement succeeds. Restart any cancelled background work your app still needs.
+
+Concurrent calls to `retire(_:)` share one attempt. Cancelling the initiating task cancels that attempt before it commits. A failed `start()` also triggers cleanup with `shutdown()`, but the original start error takes precedence.
+
 ## Upgrading from 0.1.0
+
+Existing nonthrowing `shutdown()` implementations still conform. Code that calls the protocol method directly now needs `try`.
 
 Remove the `keychainAccessGroup` argument and any reads of `BootstrapReport.orphanFailures`. The runtime no longer scans for orphaned preferences or accesses the Keychain. If you relied on automatic credential removal, handle it in your app, including credentials left by earlier versions.
 

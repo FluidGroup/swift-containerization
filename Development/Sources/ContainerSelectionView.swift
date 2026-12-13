@@ -6,6 +6,7 @@ struct ContainerSelectionView: View {
 
   let runtime: ContainerRuntime<SessionUIContext>
   @Binding var selectedID: String?
+  @Environment(ContainerAlerts.self) private var alerts
 
   @State private var environment: DemoEnvironment = .production
   @State private var isCreating = false
@@ -53,12 +54,16 @@ struct ContainerSelectionView: View {
 
   private func create() {
     isCreating = true
-    Task {
+    Task { [alerts] in
       defer {
         isCreating = false
       }
-      let entry = try await runtime.create(.init(environment: environment))
-      selectedID = entry.id.rawValue
+      do {
+        let entry = try await runtime.create(.init(environment: environment))
+        selectedID = entry.id.rawValue
+      } catch {
+        alerts.show(error)
+      }
     }
   }
 
@@ -69,6 +74,7 @@ struct ContainerActions: View {
   let runtime: ContainerRuntime<SessionUIContext>
   let entry: ContainerRuntime<SessionUIContext>.Entry
   @Binding var selectedID: String?
+  @Environment(ContainerAlerts.self) private var alerts
 
   @Environment(\.openWindow) private var openWindow
   @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
@@ -80,11 +86,15 @@ struct ContainerActions: View {
       }
     }
     Button("End Container", systemImage: "trash", role: .destructive) {
-      if selectedID == entry.id.rawValue {
-        selectedID = nil
-      }
-      Task {
-        try? await runtime.retire(entry.id)
+      Task { [alerts] in
+        do {
+          try await runtime.retire(entry.id)
+          if selectedID == entry.id.rawValue {
+            selectedID = nil
+          }
+        } catch {
+          alerts.show(error)
+        }
       }
     }
   }
