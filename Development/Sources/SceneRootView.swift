@@ -3,9 +3,6 @@ import SwiftData
 import SwiftUI
 
 /// One window. Its selection is the window's own value, so each iPad or Mac window can show a different container.
-///
-/// With nothing selected, the window shows the container picker. The toolbar menu switches containers
-/// or returns to the picker.
 struct SceneRootView: View {
 
   let appContext: AppUIContext
@@ -19,66 +16,36 @@ struct SceneRootView: View {
   }
 
   var body: some View {
-    NavigationStack {
-      Group {
-        if !appContext.isReady {
-          StatusForm(title: "Loading containers", detail: nil, showsProgress: true)
-        } else if let selectedEntry {
-          SessionView(runtime: appContext.runtime, entry: selectedEntry, selectedID: $selectedID)
-            .id(selectedEntry.id)
-            .toolbar {
-              ContainersMenu(runtime: appContext.runtime, selectedID: $selectedID)
-            }
-        } else {
+    Group {
+      if appContext.isReady {
+        NavigationSplitView {
           ContainerSelectionView(runtime: appContext.runtime, selectedID: $selectedID)
+            .navigationSplitViewColumnWidth(min: 260, ideal: 320)
+        } detail: {
+          if let selectedEntry {
+            SessionView(runtime: appContext.runtime, entry: selectedEntry, selectedID: $selectedID)
+              .id(selectedEntry.id)
+              .toolbar {
+                Menu("Container Actions", systemImage: "ellipsis.circle") {
+                  ContainerActions(runtime: appContext.runtime, entry: selectedEntry, selectedID: $selectedID)
+                }
+              }
+          } else {
+            ContentUnavailableView(
+              "Select a Container",
+              systemImage: "square.stack",
+              description: Text("Choose a saved container or create a new one in the sidebar.")
+            )
+          }
         }
+        .navigationSplitViewStyle(.balanced)
+      } else {
+        StatusForm(title: "Loading containers", detail: nil, showsProgress: true)
       }
     }
     .task {
       await appContext.bootstrap()
     }
-  }
-
-}
-
-/// Switches the window to another container, ends the shown one, or returns to the picker.
-private struct ContainersMenu: View {
-
-  let runtime: ContainerRuntime<SessionUIContext>
-  @Binding var selectedID: String?
-
-  var body: some View {
-    Menu("Containers", systemImage: "square.stack") {
-      Button("Choose or Create Container…") {
-        selectedID = nil
-      }
-      Divider()
-      ForEach(runtime.entries) { entry in
-        Button {
-          selectedID = entry.id.rawValue
-        } label: {
-          Text(label(for: entry))
-          if entry.id.rawValue == selectedID {
-            Image(systemName: "checkmark")
-          }
-        }
-        .disabled(entry.id.rawValue == selectedID)
-      }
-      if let selectedID, let id = try? ContainerID(selectedID) {
-        Divider()
-        Button("End This Container", role: .destructive) {
-          self.selectedID = nil
-          Task {
-            try? await runtime.retire(id)
-          }
-        }
-      }
-    }
-  }
-
-  private func label(for entry: ContainerRuntime<SessionUIContext>.Entry) -> String {
-    let environment = entry.configuration.environment.rawValue.capitalized
-    return "\(environment) · \(entry.id.rawValue.prefix(8))"
   }
 
 }
