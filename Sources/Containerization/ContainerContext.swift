@@ -1,13 +1,23 @@
 import ConcurrencyTaskManager
 import Foundation
+import Observation
 
 /// What one container's instance runs on: its identity, configuration, storage, and work admission.
 ///
-/// While the runtime tries to retire a container, `isActive` is false, `task(key:mode:_:)`
-/// admits nothing, and `ifActive(_:)` rejects late results. If retirement fails, the same
-/// context accepts work again. Cancelled tasks are not restarted.
+/// Each build gets its own context. Observe `phase` to distinguish a shutdown attempt
+/// from a context that has permanently stopped accepting work.
 @MainActor
+@Observable
 public final class ContainerContext<Configuration: Sendable> {
+
+  public enum Phase: Equatable, Sendable {
+    /// Accepts work, including during startup.
+    case active
+    /// Rejects new work while existing tasks drain and the instance shuts down.
+    case closing
+    /// Permanently rejects work after retirement or a failed build.
+    case closed
+  }
 
   /// The container's identity.
   public let id: ContainerID
@@ -20,7 +30,12 @@ public final class ContainerContext<Configuration: Sendable> {
   /// The preferences domain named `resourceName`.
   public let defaults: UserDefaults
 
-  public private(set) var isActive = true
+  public private(set) var phase: Phase = .active
+
+  /// Whether `task(key:mode:_:)` and `ifActive(_:)` accept work.
+  public var isActive: Bool {
+    phase == .active
+  }
 
   /// Runs the work admitted by `task(key:mode:_:)`. Retirement cancels and awaits all of it.
   /// It stays private because it would also accept work after the container closed.
@@ -71,13 +86,23 @@ public final class ContainerContext<Configuration: Sendable> {
     return try body()
   }
 
-  func close() {
-    isActive = false
+  func beginClosing() {
+    // A failed build and a concurrent retirement can both begin cleanup.
+    guard phase == .active else {
+      return
+    }
+    phase = .closing
     taskManager.cancelAll()
   }
 
-  func reopen() {
-    isActive = true
+  func cancelClosing() {
+    precondition(phase == .closing)
+    phase = .active
+  }
+
+  func finishClosing() {
+    precondition(phase == .closing)
+    phase = .closed
   }
 
   func waitForAll() async {

@@ -285,7 +285,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     try Task.checkCancellation()
     let previous = entry.phase
     entry.phase = .retiring
-    entry.context?.close()
+    entry.context?.beginClosing()
 
     let task = Task {
       try await performRetirement(of: entry, previous: previous, build: build)
@@ -347,9 +347,10 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
           }
           return built
         } catch {
-          context.close()
+          context.beginClosing()
           await context.waitForAll()
           try? await instance?.shutdown()
+          context.finishClosing()
 
           if creating {
             entries.removeAll { $0 === entry }
@@ -424,11 +425,12 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       }
       try store.markAsRemoval(entry.id)
     } catch {
-      entry.context?.reopen()
+      entry.context?.cancelClosing()
       entry.phase = resumePhase
       throw error
     }
 
+    entry.context?.finishClosing()
     entries.removeAll { $0 === entry }
   }
 

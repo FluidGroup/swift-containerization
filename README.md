@@ -81,7 +81,9 @@ The closure passed to `ContainerRuntime` builds every instance: for a new contai
 
 Call `retire(_:)` or `replace(_:)` from outside the container's own tasks. The runtime stops accepting work, cancels those tasks, and waits for them to finish before calling `shutdown()`. Only after shutdown succeeds does it mark the directory for removal. Replacement then creates a fresh container.
 
-If saving or marking fails, the error reaches the caller and the same instance accepts work again. The app can retry the operation. Keep `shutdown()` safe to retry and defer irreversible cleanup until retirement succeeds. Restart any cancelled background work your app still needs.
+Observe `containerContext.phase` to follow a shutdown attempt. It moves from `.active` to `.closing` and reaches `.closed` once retirement succeeds. If saving or marking fails, the caller receives the error and the same context returns to `.active`. Keep `shutdown()` safe to retry and defer irreversible cleanup until retirement succeeds. Restart any cancelled work your app still needs.
+
+`containerContext.isActive` is shorthand for `phase == .active`. A failed build permanently closes its context. Retrying startup on the same entry creates a fresh context.
 
 Concurrent calls to `retire(_:)` share one attempt. Cancelling the initiating task cancels that attempt before it commits. A failed `start()` also triggers cleanup with `shutdown()`, but the original start error takes precedence.
 
