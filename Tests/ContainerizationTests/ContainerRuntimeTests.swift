@@ -203,6 +203,23 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func dropIfBusyKeepsTheFirstTaskForTheKey() async throws {
+    let runtime = makeRuntime()
+    let context = try await create(.init(environment: "production"), in: runtime).context
+
+    // Both submissions happen before the main actor can run the first operation.
+    let first = context.task(key: "refresh") { @MainActor in 1 }
+    let duplicate = context.task(key: "refresh", mode: .dropIfBusy) {
+      Issue.record("The duplicate refresh should never run.")
+    }
+
+    #expect(try await first?.value == 1)
+    await #expect(throws: CancellationError.self) {
+      try await duplicate?.value
+    }
+  }
+
+  @Test
   func retirementAwaitsWorkThatNewerWorkReplaced() async throws {
     let runtime = makeRuntime()
     let context = try await create(.init(environment: "production"), in: runtime).context

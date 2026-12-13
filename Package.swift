@@ -15,8 +15,7 @@ let package = Package(
     ),
   ],
   dependencies: [
-    // TaskManager.Mode is available through 3.3.x. Version 3.4 replaces it with TaskMode.
-    .package(url: "https://github.com/VergeGroup/swift-concurrency-task-manager.git", .upToNextMinor(from: "3.3.0")),
+    .package(url: "https://github.com/VergeGroup/swift-concurrency-task-manager.git", from: "3.4.0"),
   ],
   targets: [
     .target(
