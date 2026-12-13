@@ -2,11 +2,26 @@ import Containerization
 import SwiftData
 import SwiftUI
 
+/// Keep errors in the window that started the action while its detail view changes.
+@MainActor
+@Observable
+final class ContainerAlerts {
+  private(set) var message = ""
+  var isPresented = false
+
+  func show(_ error: any Error) {
+    message = error.localizedDescription
+    isPresented = true
+  }
+}
+
 /// One window. Its selection is the window's own value, so each iPad or Mac window can show a different container.
 struct SceneRootView: View {
 
   let appContext: AppUIContext
   @Binding var selectedID: String?
+
+  @State private var alerts = ContainerAlerts()
 
   private var selectedEntry: ContainerRuntime<SessionUIContext>.Entry? {
     guard let selectedID, let id = try? ContainerID(selectedID) else {
@@ -42,6 +57,12 @@ struct SceneRootView: View {
       } else {
         StatusForm(title: "Loading containers", detail: nil, showsProgress: true)
       }
+    }
+    .environment(alerts)
+    .alert("Container operation failed", isPresented: $alerts.isPresented) {
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text(alerts.message)
     }
     .task {
       await appContext.bootstrap()
@@ -81,6 +102,7 @@ private struct SessionDetailView: View {
 
   let runtime: ContainerRuntime<SessionUIContext>
   let entry: ContainerRuntime<SessionUIContext>.Entry
+  @Environment(ContainerAlerts.self) private var alerts
   @Bindable var context: SessionUIContext
   @Binding var selectedID: String?
 
@@ -129,10 +151,14 @@ private struct SessionDetailView: View {
   /// Logout ends the whole container and starts a fresh one in the same environment.
   private func logOut() {
     let id = entry.id
-    Task {
-      let replacement = try await runtime.replace(id)
-      if selectedID == id.rawValue {
-        selectedID = replacement.id.rawValue
+    Task { [alerts] in
+      do {
+        let replacement = try await runtime.replace(id)
+        if selectedID == id.rawValue {
+          selectedID = replacement.id.rawValue
+        }
+      } catch {
+        alerts.show(error)
       }
     }
   }

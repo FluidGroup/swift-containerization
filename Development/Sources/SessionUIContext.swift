@@ -60,6 +60,12 @@ final class SessionUIContext: ContainerInstance {
     }
   }
 
+  func shutdown() async throws {
+    if modelContainer.mainContext.hasChanges {
+      try modelContainer.mainContext.save()
+    }
+  }
+
   func increment() {
     count += 1
     services.count = count
@@ -125,7 +131,7 @@ final class SessionServices {
   func signIn(as account: String) async throws {
     let task = containerContext.task(key: "signIn", mode: .dropCurrent) { [self] in
       try await authenticate()
-      guard containerContext.isActive else {
+      guard containerContext.phase == .active else {
         throw CancellationError()
       }
       self.account = account

@@ -1,13 +1,23 @@
 import ConcurrencyTaskManager
 import Foundation
+import Observation
 
 /// What one container's instance runs on: its identity, configuration, storage, and work admission.
 ///
-/// The context stays fixed for the container's whole life. Once the runtime starts retiring the
-/// container, `isActive` turns false, `task(key:mode:_:)` admits nothing, and
-/// `ifActive(_:)` rejects late results.
+/// Each build gets its own context. Observe `phase` to distinguish a shutdown attempt
+/// from a context that has permanently stopped accepting work.
 @MainActor
+@Observable
 public final class ContainerContext<Configuration: Sendable> {
+
+  public enum Phase: Equatable, Sendable {
+    /// Accepts work, including during startup.
+    case active
+    /// Rejects new work while existing tasks drain and the instance shuts down.
+    case closing
+    /// Permanently rejects work after retirement or a failed build.
+    case closed
+  }
 
   /// The container's identity.
   public let id: ContainerID
@@ -20,7 +30,7 @@ public final class ContainerContext<Configuration: Sendable> {
   /// The preferences domain named `resourceName`.
   public let defaults: UserDefaults
 
-  public private(set) var isActive = true
+  public private(set) var phase: Phase = .active
 
   /// Runs the work admitted by `task(key:mode:_:)`. Retirement cancels and awaits all of it.
   /// It stays private because it would also accept work after the container closed.
@@ -46,7 +56,7 @@ public final class ContainerContext<Configuration: Sendable> {
   /// Starts work owned by this container. Retirement cancels it and waits for it to finish
   /// before retirement finishes. Work cancelled before it started never runs.
   ///
-  /// Returns `nil` without running `operation` once the container is retiring.
+  /// Returns `nil` without running `operation` while the context is inactive.
   ///
   /// - Parameters:
   ///   - key: Groups related work. By default each call is independent.
@@ -57,7 +67,7 @@ public final class ContainerContext<Configuration: Sendable> {
     mode: some TaskMode = .dropCurrent,
     @_inheritActorContext _ operation: @Sendable @escaping @isolated(any) () async throws -> Return
   ) -> Task<Return, any Error>? {
-    guard isActive else {
+    guard phase == .active else {
       return nil
     }
     return taskManager.task(key: key, mode: mode, operation)
@@ -65,18 +75,35 @@ public final class ContainerContext<Configuration: Sendable> {
 
   /// Runs `body` only while the container is active. Use it where a result commits to shared state.
   public func ifActive<Result>(_ body: () throws -> Result) rethrows -> Result? {
-    guard isActive else {
+    guard phase == .active else {
       return nil
     }
     return try body()
   }
 
-  func close() {
-    isActive = false
+  func beginClosing() {
+    guard phase == .active else {
+      assertionFailure("Only an active context can begin closing.")
+      return
+    }
+
+    phase = .closing
+    taskManager.cancelAll()
   }
 
-  func drain() async {
-    taskManager.cancelAll()
+  func cancelClosing() {
+    assert(phase == .closing)
+
+    phase = .active
+  }
+
+  func finishClosing() {
+    assert(phase == .closing)
+
+    phase = .closed
+  }
+
+  func waitForAll() async {
     await taskManager.waitForAll()
   }
 

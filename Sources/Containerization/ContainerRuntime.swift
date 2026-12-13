@@ -6,7 +6,7 @@ import Observation
 /// The runtime builds it for a new container, or again after a relaunch for a retained one.
 /// One instance exists per container in the process, shared by every scene that shows it.
 ///
-/// Its life has three steps, each once: the runtime's factory builds it, then `start()` and `shutdown()` are called.
+/// The runtime calls `start()` once. It may retry `shutdown()` if retirement fails.
 @MainActor
 public protocol ContainerInstance: AnyObject, Sendable {
 
@@ -15,14 +15,16 @@ public protocol ContainerInstance: AnyObject, Sendable {
   /// Begins the instance's work, such as restoring a signed-in account. The instance becomes
   /// `running` only after it returns.
   ///
-  /// Throwing fails the start: the runtime calls `shutdown()`, then drains the context. A new
-  /// container is discarded; a restored one stays, and the next `instance(for:)` builds again.
+  /// A failed start triggers best-effort shutdown. The caller receives the original start error.
+  /// A new container is discarded. A restored one stays available for another build.
   func start() async throws
 
-  /// Saves and stops the app's own work when the runtime retires the container, or after `start()` failed.
+  /// Saves the instance's work after the runtime closes admission, cancels context tasks,
+  /// and waits for them to finish. Throw to stop retirement, for example if saving fails.
   ///
-  /// The context already admits no new tasks; the runtime cancels and awaits its tasks afterwards.
-  func shutdown() async
+  /// Keep the instance usable until retirement succeeds. Writing the removal marker can still
+  /// fail after this method returns, and a retry calls this method again.
+  func shutdown() async throws
 
 }
 
@@ -31,7 +33,7 @@ extension ContainerInstance {
   public func start() async throws {
   }
 
-  public func shutdown() async {
+  public func shutdown() async throws {
   }
 
 }
@@ -123,7 +125,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     /// Concurrent `instance(for:)` calls await this one task instead of building twice.
     case starting(Task<Instance, any Swift.Error>)
     /// Concurrent `retire(_:)` calls join this task. It also keeps the entry alive until retirement finishes.
-    case retiring(Task<Void, Never>)
+    case retiring(Task<Void, any Swift.Error>)
   }
 
   public struct BootstrapReport {
@@ -240,21 +242,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     let entry = Entry(id: location.id, configuration: configuration, createdAt: createdAt)
     entries.append(entry)
 
-    do {
-      _ = try await start(entry)
-    } catch {
-      entries.removeAll { $0 === entry }
-      try? store.markAsRemoval(location.id)
-      throw error
-    }
-
-    do {
-      try FileManager.default.removeItem(at: preparingMarker(for: location.id))
-    } catch {
-      try? await retire(location.id)
-      throw error
-    }
-
+    _ = try await start(entry, creating: true)
     return entry
   }
 
@@ -264,21 +252,20 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
     }
-    return try await start(entry)
+    return try await start(entry, creating: false)
   }
 
   /**
    Ends a container for good. Its storage is erased by `bootstrap()` at the next launch.
 
-   1. Marks it for removal, so it is never restored, even after a crash.
-   2. Closes admission, calls `shutdown()`, then cancels and awaits the context's tasks.
-   3. Removes it from `entries`.
+   1. Closes admission, cancels context tasks, and waits for them to finish.
+   2. Calls `shutdown()` on the instance, if one is running.
+   3. Marks the container for removal and removes it from `entries`.
 
-   The directory and defaults remain on the device until then. Erase in `shutdown()`
-   whatever must not wait.
-
-   Concurrent calls join one retirement. Retiring an unknown container does nothing.
-   Throws only when the container could not be marked, in which case it keeps running.
+   If shutdown or marking fails, the same running instance accepts work again. Concurrent
+   callers share the result. Cancelling the initiating task cancels the shared attempt.
+   Call this from outside the context's own tasks, since it waits for those tasks to finish.
+   Retiring an unknown container does nothing.
    */
   public func retire(_ id: ContainerID) async throws {
     guard let entry = entry(for: id) else {
@@ -288,30 +275,33 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     let build: Task<Instance, any Swift.Error>?
     switch entry.work {
     case .retiring(let task):
-      return await task.value
+      return try await task.value
     case .starting(let task):
       build = task
     case nil:
       build = nil
     }
 
-    try store.markAsRemoval(entry.id)
-
+    try Task.checkCancellation()
     let previous = entry.phase
-    let context = entry.context
     entry.phase = .retiring
-    context?.close()
+    entry.context?.beginClosing()
 
     let task = Task {
-      await performRetirement(of: entry, previous: previous, build: build, context: context)
+      try await performRetirement(of: entry, previous: previous, build: build)
     }
     entry.work = .retiring(task)
-    await task.value
+
+    try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: {
+      task.cancel()
+    }
   }
 
   /// Retires the container and creates a fresh one with the same configuration, as for logout.
   ///
-  /// The replacement starts only after the old container's work has drained.
+  /// A failed retirement leaves the original entry in place and creates no replacement.
   public func replace(_ id: ContainerID) async throws -> Entry {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
@@ -321,7 +311,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     return try await create(entry.configuration)
   }
 
-  private func start(_ entry: Entry) async throws -> Instance {
+  private func start(_ entry: Entry, creating: Bool) async throws -> Instance {
     switch entry.phase {
     case .running(let instance):
       return instance
@@ -344,14 +334,36 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       entry.context = context
       entry.phase = .starting
       task = Task {
-        let instance = try makeInstance(context)
+        var instance: Instance?
         do {
-          try await instance.start()
+          let built = try makeInstance(context)
+          instance = built
+          try await built.start()
+
+          if creating {
+            // Bootstrap discards directories with a preparing marker. Clear it here so
+            // a concurrent retirement that fails leaves the new container restorable.
+            try FileManager.default.removeItem(at: preparingMarker(for: entry.id))
+          }
+          return built
         } catch {
-          await instance.shutdown()
+          // The failed build owns cleanup. A retirement already in progress closed
+          // admission, and a later one will wait for this build to finish.
+          entry.context = nil
+          if case .starting = entry.phase {
+            context.beginClosing()
+          }
+
+          await context.waitForAll()
+          try? await instance?.shutdown()
+          context.finishClosing()
+
+          if creating {
+            entries.removeAll { $0 === entry }
+            try? store.markAsRemoval(entry.id)
+          }
           throw error
         }
-        return instance
       }
       entry.work = .starting(task)
     }
@@ -363,10 +375,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       if isCurrentBuild(task, of: entry) {
         entry.work = nil
         entry.phase = .failed(error)
-        let context = entry.context
-        entry.context = nil
-        context?.close()
-        await context?.drain()
       }
       throw error
     }
@@ -390,25 +398,43 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     return current == task
   }
 
-  /// Finishes a retirement that `retire(_:)` began: admission is closed and the phase is `retiring`.
+  /// A build taken over by retirement finishes here. On failure, restore its actual result
+  /// so the entry never goes back to `starting` without a build in flight.
   private func performRetirement(
     of entry: Entry,
     previous: Entry.Phase,
-    build: Task<Instance, any Swift.Error>?,
-    context: ContainerContext<Configuration>?
-  ) async {
-    let instance: Instance? =
-      switch previous {
-      case .running(let instance):
-        instance
-      case .starting:
-        try? await build?.value
-      case .idle, .failed, .retiring:
-        nil
-      }
+    build: Task<Instance, any Swift.Error>?
+  ) async throws {
+    defer {
+      entry.work = nil
+    }
 
-    await instance?.shutdown()
-    await context?.drain()
+    var resumePhase = previous
+    if let build {
+      switch await build.result {
+      case .success(let instance):
+        resumePhase = .running(instance)
+      case .failure(let error):
+        resumePhase = .failed(error)
+      }
+    }
+
+    await entry.context?.waitForAll()
+
+    do {
+      try Task.checkCancellation()
+      if case .running(let instance) = resumePhase {
+        try await instance.shutdown()
+        try Task.checkCancellation()
+      }
+      try store.markAsRemoval(entry.id)
+    } catch {
+      entry.context?.cancelClosing()
+      entry.phase = resumePhase
+      throw error
+    }
+
+    entry.context?.finishClosing()
     entries.removeAll { $0 === entry }
   }
 
