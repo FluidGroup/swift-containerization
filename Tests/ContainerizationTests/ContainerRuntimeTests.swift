@@ -479,7 +479,7 @@ final class ContainerRuntimeTests {
 
     // Both submissions happen before the main actor can run the first operation.
     let first = context.task(key: "refresh") { @MainActor in 1 }
-    let duplicate = context.task(key: "refresh", mode: .dropIfBusy) {
+    let duplicate = context.task(key: "refresh", mode: .discardIfBusy) {
       Issue.record("The duplicate refresh should never run.")
     }
 
@@ -495,7 +495,7 @@ final class ContainerRuntimeTests {
     let context = try await create(.init(environment: "production"), in: runtime).context
     let probe = WorkProbe()
 
-    context.task(key: "load", mode: .dropCurrent) {
+    context.task(key: "load", mode: .cancelExisting) {
       await probe.start()
       // Ignores cancellation, as a call into an SDK might.
       await Task.detached {
@@ -504,7 +504,7 @@ final class ContainerRuntimeTests {
       await probe.finish()
     }
     await probe.waitUntilStarted()
-    context.task(key: "load", mode: .dropCurrent) {
+    context.task(key: "load", mode: .cancelExisting) {
     }
     try await runtime.retire(context.id)
 
