@@ -15,7 +15,7 @@ let package = Package(
     ),
   ],
   dependencies: [
-    .package(url: "https://github.com/VergeGroup/swift-concurrency-task-manager.git", from: "3.4.0"),
+    .package(url: "https://github.com/VergeGroup/swift-concurrency-task-manager.git", from: "4.0.0"),
   ],
   targets: [
     .target(

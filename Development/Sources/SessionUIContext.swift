@@ -133,7 +133,7 @@ final class SessionServices {
   /// The container owns the work: if it retires first, the work is cancelled, nothing is stored,
   /// and this throws `CancellationError`.
   func signIn(as account: String) async throws {
-    let task = containerContext.task(key: "signIn", mode: .dropCurrent) { [self] in
+    let task = containerContext.task(key: "signIn", mode: .cancelExisting) { [self] in
       try await authenticate()
       guard containerContext.phase == .active else {
         throw CancellationError()

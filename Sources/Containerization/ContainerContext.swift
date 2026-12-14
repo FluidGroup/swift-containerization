@@ -62,11 +62,11 @@ public final class ContainerContext<Configuration: Sendable> {
   ///
   /// - Parameters:
   ///   - key: Groups related work. By default each call is independent.
-  ///   - mode: How to handle work for this key. Defaults to replacing existing work with `.dropCurrent`.
+  ///   - mode: How to handle work for this key. Defaults to replacing existing work with `.cancelExisting`.
   @discardableResult
   public func task<Return>(
     key: TaskKey = .distinct(),
-    mode: some TaskMode = .dropCurrent,
+    mode: some TaskMode = .cancelExisting,
     @_inheritActorContext _ operation: @Sendable @escaping @isolated(any) () async throws -> Return
   ) -> Task<Return, any Error>? {
     guard phase == .active else {
