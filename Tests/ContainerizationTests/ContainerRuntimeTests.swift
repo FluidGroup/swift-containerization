@@ -636,6 +636,57 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func replacementUsesTheSuppliedConfigurationAcrossLaunches() async throws {
+    let runtime = makeRuntime()
+    let old = try await create(.init(environment: "staging"), in: runtime)
+    let next = Session.Configuration(environment: "production")
+    let entry = try await runtime.replace(old.context.id, configuration: next)
+    let replacement = try #require(entry.instance)
+    #expect(old.didShutdown)
+    #expect(entry.id != old.context.id)
+    #expect(replacement.context.configuration == next)
+
+    let relaunched = makeRuntime()
+    try await relaunched.bootstrap()
+    #expect(relaunched.entries.map(\.id) == [entry.id])
+    let restored = try await relaunched.instance(for: entry.id)
+    #expect(restored.context.configuration == next)
+  }
+
+  @Test
+  func replacingAnUnknownIDDoesNotCreateAContainer() async throws {
+    let runtime = makeRuntime()
+    let id = ContainerID(UUID())
+    await #expect {
+      try await runtime.replace(id, configuration: .init(environment: "production"))
+    } throws: { error in
+      guard case ContainerRuntimeError.notFound(let missing) = error else {
+        return false
+      }
+      return missing == id
+    }
+    #expect(runtime.entries.isEmpty)
+    #expect(Session.builds == 0)
+  }
+
+  @Test
+  func failedSuccessorStartDoesNotRestoreTheRetiredContainer() async throws {
+    let runtime = makeRuntime()
+    let old = try await create(.init(environment: "staging"), in: runtime)
+    let next = Session.Configuration(environment: "production", failsToBuild: true)
+
+    await #expect(throws: Session.BuildFailure.self) {
+      try await runtime.replace(old.context.id, configuration: next)
+    }
+
+    #expect(old.didShutdown)
+    #expect(runtime.entries.isEmpty)
+    let relaunched = makeRuntime()
+    try await relaunched.bootstrap()
+    #expect(relaunched.entries.isEmpty)
+  }
+
+  @Test
   func replacementStartsAFreshContainerWithTheSameConfiguration() async throws {
     let runtime = makeRuntime()
     let old = try await create(.init(environment: "staging"), in: runtime)
