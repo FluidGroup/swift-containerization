@@ -55,6 +55,27 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func resourceNameIsAvailableBeforeStartupAndDuringCleanup() async throws {
+    let session = try await create(.init(environment: "production"), in: makeRuntime())
+    let id = session.context.id
+    let name = session.context.resourceName
+    let runtime = makeRuntime()
+    Session.reset()
+    try await runtime.bootstrap()
+    #expect(runtime.resourceName(for: id) == name)
+    try await runtime.retire(id)
+
+    let relaunched = makeRuntime()
+    let cleanup = RemovalProbe()
+    try await relaunched.bootstrap { removedID in
+      #expect(relaunched.resourceName(for: removedID) == name)
+      await cleanup.record(removedID)
+    }
+    #expect(await cleanup.ids == [id])
+    #expect(Session.builds == 0)
+  }
+
+  @Test
   func aRestoredContainerKnowsItsConfigurationBeforeItStarts() async throws {
     let id = try await makeRuntime().create(.init(environment: "staging")).id
     let relaunched = makeRuntime()

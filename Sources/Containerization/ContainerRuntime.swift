@@ -188,6 +188,14 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     entries.first { $0.id == id }
   }
 
+  /// Returns the preferences domain used by this runtime for the given ID.
+  ///
+  /// Use this for idle entries or during bootstrap cleanup. Computing the name
+  /// neither starts an instance nor requires that the container still exists.
+  public nonisolated func resourceName(for id: ContainerID) -> String {
+    "\(namespace)+\(id.rawValue)"
+  }
+
   /// Cleans up after earlier launches and loads the retained containers. Call it once at launch.
   ///
   /// Clears the defaults and directories of retired containers and unfinished creations.
@@ -508,10 +516,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     if case .running(let instance) = resumePhase {
       entry.pendingShutdown = instance
     }
-  }
-
-  private nonisolated func resourceName(for id: ContainerID) -> String {
-    "\(namespace)+\(id.rawValue)"
   }
 
   private func containerDirectory(for id: ContainerID) -> URL {
