@@ -104,6 +104,8 @@ A failed `start()` closes its context and drains its tasks without calling `shut
 
 For credentials, erase them in `shutdown()` and pass the same idempotent cleanup to `bootstrap(beforeRemoving:)` on every launch. This also covers an interruption between marking and shutdown. The closure runs before the runtime clears each marked container’s UserDefaults suite and deletes its directory. Apps with no external storage can call `bootstrap()`.
 
+When external records use `context.resourceName`, call `runtime.resourceName(for: id)` to get the same key for an idle entry or inside `bootstrap(beforeRemoving:)`. The lookup only uses the runtime namespace and the ID, so it works even when the configuration cannot be read.
+
 If the closure throws, the runtime keeps the container marked with its settings and files intact. The returned `BootstrapReport.removalFailures[id]` contains the error. Bootstrap continues processing other containers and skips restoration of the failed container.
 
 Make cleanup safe to repeat. An unfinished creation may never have saved credentials, and a previous attempt may have erased them before file deletion failed. The closure receives the ID even when the configuration is unreadable. Containers used by this runtime wait for the next launch.
