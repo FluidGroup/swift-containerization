@@ -274,7 +274,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     let entry = Entry(id: location.id, configuration: configuration, createdAt: createdAt)
     entries.append(entry)
 
-    _ = try await start(entry, creating: true)
+    _ = try await start(entry, origin: .created)
     return entry
   }
 
@@ -285,7 +285,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
     }
-    return try await start(entry, creating: false)
+    return try await start(entry, origin: .restored)
   }
 
   /**
@@ -347,7 +347,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     return try await create(entry.configuration)
   }
 
-  private func start(_ entry: Entry, creating: Bool) async throws -> Instance {
+  private func start(_ entry: Entry, origin: ContainerContext<Configuration>.Origin) async throws -> Instance {
     switch entry.phase {
     case .running(let instance):
       return instance
@@ -365,6 +365,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     } else {
       let context = ContainerContext(
         id: entry.id,
+        origin: origin,
         configuration: entry.configuration,
         directory: dataDirectory(for: entry.id),
         resourceName: resourceName(for: entry.id)
@@ -376,7 +377,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
           let instance = try makeInstance(context)
           try await instance.start()
 
-          if creating {
+          if origin == .created {
             // Bootstrap discards directories with a preparing marker. Clear it here so
             // a cancelled retirement before marking leaves the new container restorable.
             try FileManager.default.removeItem(at: preparingMarker(for: entry.id))
@@ -393,7 +394,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
           await context.waitForAll()
           context.finishClosing()
 
-          if creating {
+          if origin == .created {
             entries.removeAll { $0 === entry }
             try? store.markAsRemoval(entry.id)
           }

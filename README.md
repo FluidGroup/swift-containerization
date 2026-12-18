@@ -84,6 +84,8 @@ try await runtime.retire(next.id)                        // remove for good
 
 The closure passed to `ContainerRuntime` builds every instance: for a new container, for one restored after a relaunch, and for a replacement. Capture what all containers share in it. `Entry.configuration` is readable before the instance is built. A stored container whose configuration no longer decodes stays on disk, and `bootstrap()` reports it as unreadable. A runtime holds one instance type; use another runtime, with its own namespace and directory, for another kind.
 
+Use `context.origin` in the factory to decide when to initialize app-owned storage. A fresh container from `create` or `replace` has origin `.created`. Reopening a retained container after `bootstrap` gives `.restored`, including on a retry after a failed start. This lets the factory report missing data on restore instead of silently creating a new account.
+
 ## Retirement and retry
 
 Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside the container’s own tasks. The runtime closes admission, cancels those tasks, waits for them to finish, then writes the removal marker. Only then does it call `shutdown()` on a running instance.

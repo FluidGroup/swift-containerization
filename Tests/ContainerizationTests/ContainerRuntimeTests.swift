@@ -22,6 +22,7 @@ final class ContainerRuntimeTests {
   @Test
   func restoresAContainerAfterRelaunch() async throws {
     let session = try await create(.init(environment: "production"), in: makeRuntime())
+    #expect(session.context.origin == .created)
     session.context.defaults.set(3, forKey: "count")
     try Data([1]).write(to: session.context.directory.appending(path: "note"))
 
@@ -31,6 +32,7 @@ final class ContainerRuntimeTests {
 
     #expect(relaunched.entries.map(\.id) == [session.context.id])
     #expect(restored !== session)
+    #expect(restored.context.origin == .restored)
     #expect(restored.context.configuration == .init(environment: "production"))
     #expect(restored.context.defaults.integer(forKey: "count") == 3)
     #expect(try Data(contentsOf: restored.context.directory.appending(path: "note")) == Data([1]))
@@ -152,6 +154,8 @@ final class ContainerRuntimeTests {
     Session.onStart = nil
     let retry = try await runtime.instance(for: id)
     #expect(retry.context !== failedContext)
+    #expect(failedContext?.origin == .restored)
+    #expect(retry.context.origin == .restored)
     #expect(retry.context.phase == .active)
   }
 
@@ -644,6 +648,7 @@ final class ContainerRuntimeTests {
     let replacement = try #require(try await runtime.replace(old.context.id).instance)
 
     #expect(replacement.context.id != old.context.id)
+    #expect(replacement.context.origin == .created)
     #expect(replacement.context.configuration == .init(environment: "staging"))
     #expect(replacement.context.defaults.object(forKey: "count") == nil)
     #expect(old.didShutdown)
