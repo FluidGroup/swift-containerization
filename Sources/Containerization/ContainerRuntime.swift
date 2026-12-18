@@ -339,12 +339,27 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   ///
   /// A failed retirement leaves the original entry in place and creates no replacement.
   public func replace(_ id: ContainerID) async throws -> Entry {
+    try await replace(id, makeConfiguration: { $0 })
+  }
+
+  /// Retires the original container and creates a fresh one with the supplied configuration.
+  ///
+  /// Use this when a successor needs its own app-defined identity. If retirement fails,
+  /// no successor is created. A failure during creation leaves the original retired.
+  public func replace(_ id: ContainerID, configuration: Configuration) async throws -> Entry {
+    try await replace(id, makeConfiguration: { _ in configuration })
+  }
+
+  private func replace(
+    _ id: ContainerID,
+    makeConfiguration: (Configuration) -> Configuration
+  ) async throws -> Entry {
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
     }
 
     try await retire(id)
-    return try await create(entry.configuration)
+    return try await create(makeConfiguration(entry.configuration))
   }
 
   private func start(_ entry: Entry, origin: ContainerContext<Configuration>.Origin) async throws -> Instance {
