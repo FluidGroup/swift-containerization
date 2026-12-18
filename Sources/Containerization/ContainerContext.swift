@@ -10,6 +10,14 @@ import Observation
 @Observable
 public final class ContainerContext<Configuration: Sendable> {
 
+  /// Describes why the runtime is building this instance.
+  public enum Origin: Equatable, Sendable {
+    /// A new container, including the successor created by replacement.
+    case created
+    /// A retained container loaded by bootstrap, including retries after a failed start.
+    case restored
+  }
+
   public enum Phase: Equatable, Sendable {
     /// Accepts work, including during startup.
     case active
@@ -23,6 +31,8 @@ public final class ContainerContext<Configuration: Sendable> {
 
   /// The container's identity.
   public let id: ContainerID
+  /// Use this to distinguish first-time setup from reopening existing app-owned storage.
+  public let origin: Origin
   /// The configuration the container was created with. It never changes; create a new container for another one.
   public let configuration: Configuration
   /// The app's files. The runtime creates it before building the instance and deletes it at the launch after retirement.
@@ -40,11 +50,13 @@ public final class ContainerContext<Configuration: Sendable> {
 
   init(
     id: ContainerID,
+    origin: Origin,
     configuration: Configuration,
     directory: URL,
     resourceName: String
   ) {
     self.id = id
+    self.origin = origin
     self.configuration = configuration
     self.directory = directory
     self.resourceName = resourceName
