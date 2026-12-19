@@ -22,8 +22,6 @@ final class AppUIContext {
   let runtime: ContainerRuntime<SessionUIContext>
   private(set) var isReady = false
 
-  @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
-
   init() {
     self.runtime = .init(
       rootDirectory: .applicationSupport("Sessions"),
@@ -33,22 +31,18 @@ final class AppUIContext {
     }
   }
 
-  /// Every scene calls this; the first call does the work and the rest wait for it.
+  /// The runtime shares overlapping calls. Scenes opened later can skip bootstrap entirely.
   func bootstrap() async {
-    if let bootstrapTask {
-      return await bootstrapTask.value
+    guard !isReady else {
+      return
     }
 
-    let task = Task {
-      do {
-        try await runtime.bootstrap()
-      } catch {
-        print("Bootstrap failed: \(error)")
-      }
-      isReady = true
+    do {
+      try await runtime.bootstrap()
+    } catch {
+      print("Bootstrap failed: \(error)")
     }
-    bootstrapTask = task
-    await task.value
+    isReady = true
   }
 
 }

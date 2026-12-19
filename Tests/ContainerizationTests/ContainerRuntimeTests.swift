@@ -76,6 +76,130 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func bootstrapWithAnExplicitHandlerRejectsCompetingCleanup() async throws {
+    let runtime = makeRuntime()
+    let id = try await runtime.create(.init(environment: "production")).id
+    try await runtime.retire(id)
+
+    let relaunched = makeRuntime()
+    let cleanup = RemovalProbe()
+    let first = Task {
+      try await relaunched.bootstrap { id in
+        await cleanup.holdFirstRemoval(id)
+      }
+    }
+    await cleanup.waitForRemoval()
+
+    await #expect(throws: ContainerRuntime<Session>.BootstrapCleanupConflict.self) {
+      try await relaunched.bootstrap { _ in
+        Issue.record("Competing cleanup must never run.")
+      }
+    }
+
+    // The main-actor task resumes cleanup after the plain call joins this attempt.
+    Task { await cleanup.resumeRemoval() }
+    let joined = try await relaunched.bootstrap()
+    #expect(joined.removalFailures.isEmpty)
+    #expect(try await first.value.removalFailures.isEmpty)
+    #expect(await cleanup.ids == [id])
+  }
+
+  @Test(arguments: [true, false])
+  func concurrentBootstrapsShareCleanupAndRetryOnlyFailedRemovals(cancelInitiator: Bool) async throws {
+    let runtime = makeRuntime()
+    let kept = try await create(.init(environment: "staging"), in: runtime).context
+    defer {
+      kept.defaults.removePersistentDomain(forName: kept.resourceName)
+    }
+    let retired = try await create(.init(environment: "production"), in: runtime).context
+    try await runtime.retire(retired.id)
+    try Data([0]).write(to: retired.directory.deletingLastPathComponent().appending(path: "container.json"))
+
+    let cleanup = RemovalProbe()
+    let relaunched = ContainerRuntime(
+      rootDirectory: .init(url: root),
+      namespace: namespace,
+      beforeRemoving: { [name = retired.resourceName] id, resourceName in
+        #expect(resourceName == name)
+        await cleanup.holdFirstRemoval(id)
+        try Task.checkCancellation()
+      }
+    ) { context in
+      Session(context: context)
+    }
+
+    await #expect(throws: ContainerRuntime<Session>.BootstrapCleanupConflict.self) {
+      try await relaunched.bootstrap { _ in
+        Issue.record("The runtime's cleanup must never be overridden.")
+      }
+    }
+
+    let first = Task { try await relaunched.bootstrap() }
+    await cleanup.waitForRemoval()
+    let second = Task {
+      // This task stays on the main actor until bootstrap suspends to wait for the first call.
+      Task { await cleanup.resumeRemoval() }
+      return try await relaunched.bootstrap()
+    }
+    (cancelInitiator ? first : second).cancel()
+
+    let reports = try await [first.value, second.value]
+    for report in reports {
+      #expect(report.unreadable.isEmpty)
+      if cancelInitiator {
+        #expect(report.removalFailures[retired.id] is CancellationError)
+      } else {
+        #expect(report.removalFailures.isEmpty)
+      }
+    }
+    #expect(await cleanup.ids == [retired.id])
+    #expect(retired.defaults.bool(forKey: "built") == cancelInitiator)
+    #expect(relaunched.entries.map(\.id) == [kept.id])
+
+    let retry = try await relaunched.bootstrap()
+    #expect(retry.removalFailures.isEmpty)
+    #expect(await cleanup.ids == (cancelInitiator ? [retired.id, retired.id] : [retired.id]))
+    #expect(retired.defaults.object(forKey: "built") == nil)
+    #expect(relaunched.entries.map(\.id) == [kept.id])
+  }
+
+  @Test
+  func aThrownBootstrapErrorReachesAllCallersAndAllowsAnotherAttempt() async throws {
+    let runtime = makeRuntime()
+    let id = try await runtime.create(.init(environment: "production")).id
+    try await runtime.retire(id)
+    let relaunched = makeRuntime()
+    let cleanup = RemovalProbe()
+    let first = Task {
+      try await relaunched.bootstrap { id in
+        await cleanup.holdFirstRemoval(id)
+      }
+    }
+    await cleanup.waitForRemoval()
+
+    do {
+      // Make the final inventory read fail after the shared attempt has begun.
+      try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: root.path)
+      defer {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+      }
+      let second = Task {
+        Task { await cleanup.resumeRemoval() }
+        return try await relaunched.bootstrap()
+      }
+      let firstError = await #expect(throws: CocoaError.self) { try await first.value }
+      let secondError = await #expect(throws: CocoaError.self) { try await second.value }
+      #expect(firstError?.code == secondError?.code)
+    }
+
+    let retry = try await relaunched.bootstrap { id in
+      await cleanup.record(id)
+    }
+    #expect(retry.removalFailures.isEmpty)
+    #expect(await cleanup.ids == [id, id])
+  }
+
+  @Test
   func aRestoredContainerKnowsItsConfigurationBeforeItStarts() async throws {
     let id = try await makeRuntime().create(.init(environment: "staging")).id
     let relaunched = makeRuntime()
@@ -947,9 +1071,28 @@ private final class Guest: ContainerInstance {
 private actor RemovalProbe {
 
   private(set) var ids: [ContainerID] = []
+  private var pending: CheckedContinuation<Void, Never>?
 
   func record(_ id: ContainerID) {
     ids.append(id)
+  }
+
+  func holdFirstRemoval(_ id: ContainerID) async {
+    record(id)
+    if ids.count == 1 {
+      await withCheckedContinuation { pending = $0 }
+    }
+  }
+
+  func waitForRemoval() async {
+    while pending == nil {
+      await Task.yield()
+    }
+  }
+
+  func resumeRemoval() {
+    pending?.resume()
+    pending = nil
   }
 
 }

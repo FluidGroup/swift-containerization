@@ -67,14 +67,15 @@ final class SessionServices {
 
 let runtime = ContainerRuntime(
   rootDirectory: .applicationSupport("Sessions"),
-  namespace: "com.example.app"
+  namespace: "com.example.app",
+  beforeRemoving: { id, _ in
+    try await credentials.eraseIfPresent(for: id)
+  }
 ) { context in
   SessionUIContext(services: SessionServices(containerContext: context))
 }
 
-try await runtime.bootstrap { id in
-  try await credentials.eraseIfPresent(for: id)
-}
+try await runtime.bootstrap()
 let entry = try await runtime.create(.init(environment: .production))
 let session = try await runtime.instance(for: entry.id)  // the shared instance, from any scene
 try await session.saveChanges()                          // stop here if saving fails
@@ -82,7 +83,7 @@ let next = try await runtime.replace(entry.id)           // logout
 try await runtime.retire(next.id)                        // remove for good
 ```
 
-The closure passed to `ContainerRuntime` builds every instance: for a new container, for one restored after a relaunch, and for a replacement. Capture what all containers share in it. `Entry.configuration` is readable before the instance is built. A stored container whose configuration no longer decodes stays on disk, and `bootstrap()` reports it as unreadable. A runtime holds one instance type; use another runtime, with its own namespace and directory, for another kind.
+The trailing closure passed to `ContainerRuntime` builds every instance: for a new container, for one restored after a relaunch, and for a replacement. Capture what all containers share in it. `Entry.configuration` is readable before the instance is built. A stored container whose configuration no longer decodes stays on disk, and `bootstrap()` reports it as unreadable. A runtime holds one instance type; use another runtime, with its own namespace and directory, for another kind.
 
 Use `context.origin` in the factory to decide when to initialize app-owned storage. A fresh container from `create` or `replace` has origin `.created`. Reopening a retained container after `bootstrap` gives `.restored`, including on a retry after a failed start. This lets the factory report missing data on restore instead of silently creating a new account.
 
@@ -106,9 +107,13 @@ A failed `start()` closes its context and drains its tasks without calling `shut
 
 ## Cleaning up app-owned storage
 
-For credentials, erase them in `shutdown()` and pass the same idempotent cleanup to `bootstrap(beforeRemoving:)` on every launch. This also covers an interruption between marking and shutdown. The closure runs before the runtime clears each marked container’s UserDefaults suite and deletes its directory. Apps with no external storage can call `bootstrap()`.
+Erase credentials in `shutdown()` and pass the same idempotent cleanup to the runtime initializer as `beforeRemoving`. This covers an interruption between marking and shutdown. The closure receives the ID and its `resourceName` before the runtime clears the UserDefaults suite and deletes the directory. Apps with no external storage can omit the handler.
 
-When external records use `context.resourceName`, call `runtime.resourceName(for: id)` to get the same key for an idle entry or inside `bootstrap(beforeRemoving:)`. The lookup only uses the runtime namespace and the ID, so it works even when the configuration cannot be read.
+Every scene can call `bootstrap()`. Overlapping calls on one runtime share the report or thrown error from one attempt. A later call retries marked removals and skips entries already loaded. Cleanup runs in the initiating task and can respond to cancellation by throwing. Cancelling a waiting caller leaves it waiting for the same result. Avoid awaiting the runtime's own bootstrap from inside cleanup.
+
+For a single startup owner, `bootstrap(beforeRemoving:)` accepts an ID-only handler for that attempt. Supply it again on every retry. A plain `bootstrap()` call can join the attempt. Passing a per-call handler while any bootstrap is running or when the runtime has a configured handler throws `BootstrapCleanupConflict`. This prevents one caller's cleanup from silently replacing another's.
+
+Use `runtime.resourceName(for: id)` to get the same key for an idle entry or inside `bootstrap(beforeRemoving:)`. The lookup only uses the runtime namespace and the ID, so it works even when the configuration cannot be read.
 
 If the closure throws, the runtime keeps the container marked with its settings and files intact. The returned `BootstrapReport.removalFailures[id]` contains the error. Bootstrap continues processing other containers and skips restoration of the failed container.
 
