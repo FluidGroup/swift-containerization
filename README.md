@@ -18,7 +18,7 @@ import Containerization
 @Observable
 final class SessionUIContext: ContainerInstance {
 
-  struct Configuration: Codable, Sendable {
+  struct Configuration: Codable, Sendable, Equatable {
     let environment: Environment
   }
 
@@ -92,9 +92,9 @@ Finish any work that can veto logout, such as saving edits, before calling `reti
 
 Use `try await runtime.replace(id)` to keep the original configuration. Pass `try await runtime.replace(id, configuration: next)` when the successor needs different settings or a fresh application-defined identity. Both forms finish retirement first. If starting the successor fails, the original stays retired and the caller can retry creation with `create`.
 
-Overlapping `replace(id)` calls share the same entry or error, even after the original entry disappears while the successor starts. A later call with the old ID throws `notFound` after a successful replacement. Other IDs and direct calls to `create` proceed independently. Never await the same replacement from its own `shutdown()` or `start()`.
+Overlapping replacements of the same ID share one entry or error when the requested configurations compare equal. `replace(id)` requests the original configuration, even after the original entry disappears while the successor starts. A call requesting a different configuration throws `ContainerRuntime<SessionUIContext>.ReplacementConflict`.
 
-If either call supplies a configuration, the second throws `ContainerRuntime<SessionUIContext>.ReplacementConflict`. The runtime cannot assume that two configurations refer to the same identity. When multiple callers need one new app-defined identity, coordinate that request before calling `replace(_:configuration:)`.
+After a successful replacement, a later call with the old ID throws `notFound`. Other IDs and direct calls to `create` proceed independently. Never await the same replacement from its own `shutdown()` or `start()`.
 
 Cancelling the initiating caller follows the retirement rules below. Cancelling another caller leaves the shared operation running and that caller still receives its result.
 
@@ -123,6 +123,10 @@ Make cleanup safe to repeat. An unfinished creation may never have saved credent
 The runtime clears the keys and values with [`removePersistentDomain(forName:)`](https://developer.apple.com/documentation/foundation/userdefaults/removepersistentdomain%28forname%3A%29). The OS manages the [UserDefaults files](https://developer.apple.com/documentation/foundation/userdefaults) and may keep an empty preferences file.
 
 If deletion stops midway, the removal marker stays in place until the other files are gone. If the app exits after deleting the marker, `bootstrap()` removes the empty UUID directory on the next launch. An unmarked directory with data and missing metadata stays on disk and appears in `BootstrapReport.unreadable`.
+
+## Upgrading from 0.2.0
+
+`ContainerInstance.Configuration` now requires `Equatable`. Add the conformance to existing configurations. Include every value that distinguishes two successors, especially account and storage identifiers. Callers that generate a fresh identity for each request will ask for different successors.
 
 ## Upgrading from 0.1.0
 

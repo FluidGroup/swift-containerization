@@ -725,7 +725,8 @@ final class ContainerRuntimeTests {
       }
     }
 
-    let first = Task { try await runtime.replace(original.id) }
+    // The implicit request must resolve to the original value even after retirement.
+    let first = Task { try await runtime.replace(original.id, configuration: original.configuration) }
     while pending == nil {
       await Task.yield()
     }
@@ -775,7 +776,7 @@ final class ContainerRuntimeTests {
   }
 
   @Test(arguments: [true, false])
-  func explicitConfigurationIsExclusiveOnlyForTheOriginalID(explicitFirst: Bool) async throws {
+  func replacementsCompareConfigurationsDuringSuccessorStartup(explicitFirst: Bool) async throws {
     let runtime = makeRuntime()
     let original = try await runtime.create(.init(environment: "staging"))
     let other = try await runtime.create(original.configuration)
@@ -795,10 +796,13 @@ final class ContainerRuntimeTests {
       await Task.yield()
     }
 
+    #expect(runtime.entry(for: original.id) == nil)
     let independent = try await runtime.replace(other.id)
     let created = try await runtime.create(next)
+    let expected = explicitFirst ? next : original.configuration
+    let conflicting = explicitFirst ? original.configuration : next
     await #expect {
-      try await runtime.replace(original.id, configuration: next)
+      try await runtime.replace(original.id, configuration: conflicting)
     } throws: { error in
       (error as? ContainerRuntime<Session>.ReplacementConflict)?.id == original.id
     }
@@ -807,9 +811,10 @@ final class ContainerRuntimeTests {
         try await runtime.replace(original.id)
       }
     }
-    startup?.resume()
-    let replacement = try await first.value
-    #expect(replacement.configuration == (explicitFirst ? next : original.configuration))
+    Task { startup?.resume() }
+    let replacement = try await runtime.replace(original.id, configuration: expected)
+    #expect(try await first.value === replacement)
+    #expect(replacement.configuration == expected)
     #expect(runtime.entries.map(\.id) == [replacement.id, independent.id, created.id])
   }
 
@@ -1085,7 +1090,7 @@ private final class Session: ContainerInstance {
 @MainActor
 private final class Guest: ContainerInstance {
 
-  struct Configuration: Codable, Sendable {
+  struct Configuration: Codable, Sendable, Equatable {
     var nickname: String
   }
 

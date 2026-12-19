@@ -10,7 +10,9 @@ import Observation
 @MainActor
 public protocol ContainerInstance: AnyObject, Sendable {
 
-  associatedtype Configuration: Codable & Sendable
+  /// Equal configurations must be interchangeable for the same replacement request.
+  /// Include any account or storage identity in the equality comparison.
+  associatedtype Configuration: Codable & Sendable & Equatable
 
   /// Begins the instance's work, such as restoring a signed-in account. The instance becomes
   /// `running` only after it returns.
@@ -345,7 +347,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     }
   }
 
-  /// Overlapping replacements cannot share an attempt when either specifies a configuration.
+  /// Another replacement of this container is starting a successor with a different configuration.
   public struct ReplacementConflict: Swift.Error {
     /// The ID of the original container.
     public let id: ContainerID
@@ -354,21 +356,25 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   /// One attempt, from closing the original through starting its successor.
   @MainActor
   private final class Replacement {
-    let keepsConfiguration: Bool
+    /// Resolves `replace(_:)` after the original entry has left the runtime.
+    let originalConfiguration: Configuration
+    /// The configuration shared by all callers joining this attempt.
+    let configuration: Configuration
     var waiters: [CheckedContinuation<Entry, any Swift.Error>] = []
 
-    init(keepsConfiguration: Bool) {
-      self.keepsConfiguration = keepsConfiguration
+    init(originalConfiguration: Configuration, configuration: Configuration) {
+      self.originalConfiguration = originalConfiguration
+      self.configuration = configuration
     }
   }
 
   /// Retires the container and creates a fresh one with the same configuration, as for logout.
   ///
-  /// Concurrent calls for the same ID share one successor or error through startup.
+  /// Concurrent calls for the same ID and configuration share one successor or error through startup.
   /// Cancelling the initiating caller follows the cancellation rules of `retire(_:)`.
   /// Cancelling a waiter does not interrupt the attempt. It still receives the result.
   /// A failed retirement leaves the original entry in place and creates no replacement.
-  /// Throws `ReplacementConflict` if a replacement with an explicit configuration is in progress.
+  /// Throws `ReplacementConflict` if a replacement using a different configuration is in progress.
   public func replace(_ id: ContainerID) async throws -> Entry {
     try await replace(id, newConfiguration: nil)
   }
@@ -377,15 +383,16 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   ///
   /// Use this when a successor needs its own app-defined identity. If retirement fails,
   /// no successor is created. A failure during creation leaves the original retired.
-  /// Throws `ReplacementConflict` if any replacement of this ID is in progress.
-  /// Configurations need not be equatable, so even identical values are exclusive.
+  /// Joins an in-progress replacement of this ID if the requested configurations compare equal.
+  /// Otherwise the later call throws `ReplacementConflict`.
   public func replace(_ id: ContainerID, configuration: Configuration) async throws -> Entry {
     try await replace(id, newConfiguration: configuration)
   }
 
   private func replace(_ id: ContainerID, newConfiguration: Configuration?) async throws -> Entry {
     if let pending = replacements[id] {
-      guard pending.keepsConfiguration, newConfiguration == nil else {
+      let requested = newConfiguration ?? pending.originalConfiguration
+      guard pending.configuration == requested else {
         throw ReplacementConflict(id: id)
       }
       return try await withCheckedThrowingContinuation { pending.waiters.append($0) }
@@ -394,12 +401,15 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       throw ContainerRuntimeError.notFound(id)
     }
 
-    let pending = Replacement(keepsConfiguration: newConfiguration == nil)
+    let pending = Replacement(
+      originalConfiguration: entry.configuration,
+      configuration: newConfiguration ?? entry.configuration
+    )
     replacements[id] = pending
     let result: Result<Entry, any Swift.Error>
     do {
       try await retire(id)
-      result = .success(try await create(newConfiguration ?? entry.configuration))
+      result = .success(try await create(pending.configuration))
     } catch {
       result = .failure(error)
     }
