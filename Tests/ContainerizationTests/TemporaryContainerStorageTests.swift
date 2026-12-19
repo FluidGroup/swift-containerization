@@ -38,6 +38,36 @@ struct TemporaryContainerStorageTests {
   }
 
   @Test
+  func reopenedRuntimeUsesItsConfiguredCleanupBeforeRemovingStorage() async throws {
+    let storage = try TemporaryContainerStorage()
+    let retired: ContainerContext<String>
+    do {
+      let runtime = try await storage.makeRuntime(makeInstance: Session.init)
+      let entry = try await runtime.create("first")
+      retired = try #require(entry.instance).context
+      retired.defaults.set(42, forKey: "count")
+      try await runtime.retire(entry.id)
+    }
+
+    do {
+      let runtime = try await storage.makeRuntime(
+        beforeRemoving: { [expectedID = retired.id, expectedName = retired.resourceName] id, resourceName in
+          #expect(id == expectedID)
+          #expect(resourceName == expectedName)
+          throw Session.Failure()
+        },
+        makeInstance: Session.init
+      )
+      let report = try await runtime.bootstrap()
+      #expect(report.removalFailures[retired.id] is Session.Failure)
+      #expect(retired.defaults.integer(forKey: "count") == 42)
+      #expect(FileManager.default.fileExists(atPath: retired.directory.path))
+    }
+    try await storage.tearDown()
+    #expect(retired.defaults.object(forKey: "count") == nil)
+  }
+
+  @Test
   func aLiveRuntimeExcludesOtherOwnersAndTeardown() async throws {
     let storage = try TemporaryContainerStorage()
     do {

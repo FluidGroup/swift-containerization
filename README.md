@@ -115,11 +115,11 @@ A failed `start()` closes its context and drains its tasks without calling `shut
 
 Erase credentials in `shutdown()` and pass the same idempotent cleanup to the runtime initializer as `beforeRemoving`. This covers an interruption between marking and shutdown. The closure receives the ID and its `resourceName` before the runtime clears the UserDefaults suite and deletes the directory. Apps with no external storage can omit the handler.
 
-Every scene can call `bootstrap()`. Overlapping calls on one runtime share the report or thrown error from one attempt. A later call retries marked removals and skips entries already loaded. Cleanup runs in the initiating task and can respond to cancellation by throwing. Cancelling a waiting caller leaves it waiting for the same result. Avoid awaiting the runtime's own bootstrap from inside cleanup.
+The app can own one runtime and await `bootstrap()` before presenting its content. In the demo, each window asks the same app context to bootstrap. Overlapping calls on that runtime share a single attempt and receive the same report or thrown error. A later call retries marked removals with the same handler and skips entries already loaded.
 
-For a single startup owner, `bootstrap(beforeRemoving:)` accepts an ID-only handler for that attempt. Supply it again on every retry. A plain `bootstrap()` call can join the attempt. Passing a per-call handler while any bootstrap is running or when the runtime has a configured handler throws `BootstrapCleanupConflict`. This prevents one caller's cleanup from silently replacing another's.
+Cleanup runs in the initiating task and can respond to cancellation by throwing. Cancelling a waiting caller leaves it waiting for the same result. Avoid awaiting the runtime's own bootstrap from inside cleanup.
 
-Use `runtime.resourceName(for: id)` to get the same key for an idle entry or inside `bootstrap(beforeRemoving:)`. The lookup only uses the runtime namespace and the ID, so it works even when the configuration cannot be read.
+Use `runtime.resourceName(for: id)` to get the same key for an idle entry. The lookup only uses the runtime namespace and the ID, so it works even when the configuration cannot be read.
 
 If the closure throws, the runtime keeps the container marked with its settings and files intact. The returned `BootstrapReport.removalFailures[id]` contains the error. Bootstrap continues processing other containers and skips restoration of the failed container.
 
@@ -130,6 +130,8 @@ The runtime clears the keys and values with [`removePersistentDomain(forName:)`]
 If deletion stops midway, the removal marker stays in place until the other files are gone. If the app exits after deleting the marker, `bootstrap()` removes the empty UUID directory on the next launch. An unmarked directory with data and missing metadata stays on disk and appears in `BootstrapReport.unreadable`.
 
 ## Upgrading from 0.2.0
+
+Move the closure from `bootstrap(beforeRemoving:)` to the `beforeRemoving` argument of `ContainerRuntime.init` and call `bootstrap()`. The runtime retains the closure and supplies both the container ID and its resource name. Use the supplied name to avoid capturing the runtime. If cleanup only needs the ID, use `{ id, _ in … }`.
 
 `ContainerInstance.Configuration` now requires `Equatable`. Add the conformance to existing configurations. Include every value that distinguishes two successors, especially account and storage identifiers. Callers that generate a fresh identity for each request will ask for different successors.
 
@@ -168,7 +170,9 @@ func relaunch() async throws {
 }
 ```
 
-For a preview, keep one fixture and runtime in the preview's state owner across view updates. When the preview ends, release the runtime and call `tearDown()` from outside any context task. A live runtime or a drain in progress causes `makeRuntime` and `tearDown` to throw `.inUse`. Supply isolated credentials, networking and analytics through your factory. Teardown only removes the fixture's directory and the preferences suites used by its contexts.
+Pass `beforeRemoving` to `storage.makeRuntime` to test cleanup on a simulated launch. The handler runs during `bootstrap()`. Teardown only removes the fixture's directory and the preferences suites used by its contexts.
+
+For a preview, keep one fixture and runtime in the preview's state owner across view updates. When the preview ends, release the runtime and call `tearDown()` from outside any context task. A live runtime or a drain in progress causes `makeRuntime` and `tearDown` to throw `.inUse`. Supply isolated credentials, networking and analytics through your factory.
 
 ## Demo
 

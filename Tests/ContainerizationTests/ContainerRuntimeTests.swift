@@ -65,38 +65,30 @@ final class ContainerRuntimeTests {
     #expect(runtime.resourceName(for: id) == name)
     try await runtime.retire(id)
 
-    let relaunched = makeRuntime()
     let cleanup = RemovalProbe()
-    try await relaunched.bootstrap { removedID in
-      #expect(relaunched.resourceName(for: removedID) == name)
+    let relaunched = makeRuntime { removedID, resourceName in
+      #expect(resourceName == name)
       await cleanup.record(removedID)
     }
+    try await relaunched.bootstrap()
     #expect(await cleanup.ids == [id])
     #expect(Session.builds == 0)
   }
 
   @Test
-  func bootstrapWithAnExplicitHandlerRejectsCompetingCleanup() async throws {
+  func concurrentBootstrapsShareOneCleanup() async throws {
     let runtime = makeRuntime()
     let id = try await runtime.create(.init(environment: "production")).id
     try await runtime.retire(id)
 
-    let relaunched = makeRuntime()
     let cleanup = RemovalProbe()
-    let first = Task {
-      try await relaunched.bootstrap { id in
-        await cleanup.holdFirstRemoval(id)
-      }
+    let relaunched = makeRuntime { id, _ in
+      await cleanup.holdFirstRemoval(id)
     }
+    let first = Task { try await relaunched.bootstrap() }
     await cleanup.waitForRemoval()
 
-    await #expect(throws: ContainerRuntime<Session>.BootstrapCleanupConflict.self) {
-      try await relaunched.bootstrap { _ in
-        Issue.record("Competing cleanup must never run.")
-      }
-    }
-
-    // The main-actor task resumes cleanup after the plain call joins this attempt.
+    // The main-actor task resumes cleanup after the second call joins this attempt.
     Task { await cleanup.resumeRemoval() }
     let joined = try await relaunched.bootstrap()
     #expect(joined.removalFailures.isEmpty)
@@ -116,22 +108,10 @@ final class ContainerRuntimeTests {
     try Data([0]).write(to: retired.directory.deletingLastPathComponent().appending(path: "container.json"))
 
     let cleanup = RemovalProbe()
-    let relaunched = ContainerRuntime(
-      rootDirectory: .init(url: root),
-      namespace: namespace,
-      beforeRemoving: { [name = retired.resourceName] id, resourceName in
-        #expect(resourceName == name)
-        await cleanup.holdFirstRemoval(id)
-        try Task.checkCancellation()
-      }
-    ) { context in
-      Session(context: context)
-    }
-
-    await #expect(throws: ContainerRuntime<Session>.BootstrapCleanupConflict.self) {
-      try await relaunched.bootstrap { _ in
-        Issue.record("The runtime's cleanup must never be overridden.")
-      }
+    let relaunched = makeRuntime { [name = retired.resourceName] id, resourceName in
+      #expect(resourceName == name)
+      await cleanup.holdFirstRemoval(id)
+      try Task.checkCancellation()
     }
 
     let first = Task { try await relaunched.bootstrap() }
@@ -168,13 +148,11 @@ final class ContainerRuntimeTests {
     let runtime = makeRuntime()
     let id = try await runtime.create(.init(environment: "production")).id
     try await runtime.retire(id)
-    let relaunched = makeRuntime()
     let cleanup = RemovalProbe()
-    let first = Task {
-      try await relaunched.bootstrap { id in
-        await cleanup.holdFirstRemoval(id)
-      }
+    let relaunched = makeRuntime { id, _ in
+      await cleanup.holdFirstRemoval(id)
     }
+    let first = Task { try await relaunched.bootstrap() }
     await cleanup.waitForRemoval()
 
     do {
@@ -192,9 +170,7 @@ final class ContainerRuntimeTests {
       #expect(firstError?.code == secondError?.code)
     }
 
-    let retry = try await relaunched.bootstrap { id in
-      await cleanup.record(id)
-    }
+    let retry = try await relaunched.bootstrap()
     #expect(retry.removalFailures.isEmpty)
     #expect(await cleanup.ids == [id, id])
   }
@@ -338,11 +314,11 @@ final class ContainerRuntimeTests {
       try FileManager.default.removeItem(at: container.appending(path: "container.json"))
     }
 
-    let relaunched = makeRuntime()
     let cleanup = RemovalProbe()
-    try await relaunched.bootstrap { id in
+    let relaunched = makeRuntime { id, _ in
       await cleanup.record(id)
     }
+    try await relaunched.bootstrap()
 
     #expect(await cleanup.ids == [session.context.id])
     #expect(relaunched.entries.isEmpty)
@@ -359,10 +335,10 @@ final class ContainerRuntimeTests {
 
     // Reproduce an interruption between unlinking the last marker and removing its parent.
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-    let relaunched = makeRuntime()
-    let report = try await relaunched.bootstrap { _ in
+    let relaunched = makeRuntime { _, _ in
       Issue.record("Cleanup already ran before the marker disappeared.")
     }
+    let report = try await relaunched.bootstrap()
 
     #expect(report.unreadable.isEmpty)
     #expect(report.removalFailures.isEmpty)
@@ -378,9 +354,10 @@ final class ContainerRuntimeTests {
     try Data([7]).write(to: note)
     let other = try store.create(ContainerID("unrelated"))
 
-    let report = try await makeRuntime().bootstrap { _ in
+    let runtime = makeRuntime { _, _ in
       Issue.record("Unmarked storage must not trigger external cleanup.")
     }
+    let report = try await runtime.bootstrap()
 
     #expect(Set(report.unreadable.keys) == [damaged.id, other.id])
     #expect(try Data(contentsOf: note) == Data([7]))
@@ -423,7 +400,9 @@ final class ContainerRuntimeTests {
 
   @Test
   func failedShutdownKeepsTheInstanceOnlyForRetryingReplacement() async throws {
-    let runtime = makeRuntime()
+    let runtime = makeRuntime { _, _ in
+      Issue.record("Pending shutdown must keep its storage until the next launch.")
+    }
     let entry = try await runtime.create(.init(environment: "staging"))
     let original = try #require(entry.instance.map(ObjectIdentifier.init))
     let context = try #require(entry.instance?.context)
@@ -470,9 +449,7 @@ final class ContainerRuntimeTests {
     }
     #expect(Session.builds == 1)
 
-    try await runtime.bootstrap { _ in
-      Issue.record("Pending shutdown must keep its storage until the next launch.")
-    }
+    try await runtime.bootstrap()
     #expect(context.defaults.integer(forKey: "count") == 7)
     #expect(FileManager.default.fileExists(atPath: context.directory.path))
 
@@ -503,11 +480,11 @@ final class ContainerRuntimeTests {
       #expect(context.phase == .shutdownFailed)
     }
 
-    let relaunched = makeRuntime()
     let cleanup = RemovalProbe()
-    try await relaunched.bootstrap { id in
+    let relaunched = makeRuntime { id, _ in
       await cleanup.record(id)
     }
+    try await relaunched.bootstrap()
 
     #expect(await cleanup.ids == [context.id])
     #expect(relaunched.entries.isEmpty)
@@ -597,15 +574,15 @@ final class ContainerRuntimeTests {
   @Test
   func bootstrapNeverErasesContainersUsedInTheSameLaunch() async throws {
     let restored = try await create(.init(environment: "production"), in: makeRuntime()).context
-    let runtime = makeRuntime()
+    let runtime = makeRuntime { _, _ in
+      Issue.record("A container used by this runtime must wait for the next launch.")
+    }
     let created = try await create(.init(environment: "production"), in: runtime).context
     try await runtime.retire(created.id)
     try await runtime.bootstrap()
     try await runtime.retire(restored.id)
 
-    try await runtime.bootstrap { _ in
-      Issue.record("A container used by this runtime must wait for the next launch.")
-    }
+    try await runtime.bootstrap()
 
     #expect(runtime.entries.isEmpty)
     for context in [created, restored] {
@@ -1009,8 +986,8 @@ final class ContainerRuntimeTests {
     #expect(runtime.entries.map(\.id) == [replacement.context.id])
   }
 
-  @Test
-  func failedAppCleanupPreservesFilesAndDefaultsUntilRetry() async throws {
+  @Test(arguments: [true, false])
+  func failedAppCleanupPreservesFilesAndDefaultsUntilRetry(afterRelaunch: Bool) async throws {
     struct CleanupFailure: Error {}
 
     let runtime = makeRuntime()
@@ -1025,14 +1002,16 @@ final class ContainerRuntimeTests {
     try await runtime.retire(blocked.id)
     try await runtime.retire(other.id)
 
-    let relaunched = makeRuntime()
     let cleanup = RemovalProbe()
-    let report = try await relaunched.bootstrap { [blockedID = blocked.id] id in
+    let beforeRemoving: @Sendable (ContainerID, String) async throws -> Void = { [blockedID = blocked.id] id, _ in
+      let previous = await cleanup.ids
       await cleanup.record(id)
-      if id == blockedID {
+      if id == blockedID, !previous.contains(id) {
         throw CleanupFailure()
       }
     }
+    let relaunched = makeRuntime(beforeRemoving: beforeRemoving)
+    let report = try await relaunched.bootstrap()
 
     let attempts = await cleanup.ids
     #expect(attempts.count == 2)
@@ -1045,12 +1024,10 @@ final class ContainerRuntimeTests {
     #expect(!FileManager.default.fileExists(atPath: other.directory.path))
     #expect(other.defaults.object(forKey: "built") == nil)
 
-    let retry = RemovalProbe()
-    let retried = try await makeRuntime().bootstrap { id in
-      await retry.record(id)
-    }
+    let retry = afterRelaunch ? makeRuntime(beforeRemoving: beforeRemoving) : relaunched
+    let retried = try await retry.bootstrap()
 
-    #expect(await retry.ids == [blocked.id])
+    #expect(await cleanup.ids == attempts + [blocked.id])
     #expect(retried.removalFailures.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: blocked.directory.path))
     #expect(blocked.defaults.object(forKey: "built") == nil)
@@ -1134,7 +1111,13 @@ final class ContainerRuntimeTests {
   }
 
   private func makeRuntime() -> ContainerRuntime<Session> {
-    .init(rootDirectory: .init(url: root), namespace: namespace) { context in
+    makeRuntime(beforeRemoving: nil)
+  }
+
+  private func makeRuntime(
+    beforeRemoving: (@Sendable (ContainerID, String) async throws -> Void)?
+  ) -> ContainerRuntime<Session> {
+    .init(rootDirectory: .init(url: root), namespace: namespace, beforeRemoving: beforeRemoving) { context in
       Session(context: context)
     }
   }

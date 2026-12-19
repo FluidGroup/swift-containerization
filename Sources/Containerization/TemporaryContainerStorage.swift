@@ -41,7 +41,9 @@ public final class TemporaryContainerStorage {
   ///
   /// Reopening cancels and drains the previous launch's context tasks. It preserves files
   /// and preferences without retiring containers or calling `shutdown()`.
+  /// Supply `beforeRemoving` to exercise app cleanup during this runtime's bootstrap attempts.
   public func makeRuntime<Instance: ContainerInstance>(
+    beforeRemoving: (@Sendable (ContainerID, String) async throws -> Void)? = nil,
     makeInstance: @escaping @MainActor (ContainerContext<Instance.Configuration>) throws -> Instance
   ) async throws -> ContainerRuntime<Instance> {
     try await finishLaunch()
@@ -49,7 +51,8 @@ public final class TemporaryContainerStorage {
     var contexts: [ContainerContext<Instance.Configuration>] = []
     let runtime = ContainerRuntime<Instance>(
       rootDirectory: root,
-      namespace: root.url.lastPathComponent
+      namespace: root.url.lastPathComponent,
+      beforeRemoving: beforeRemoving
     ) { [self] context in
       // A throwing factory can already have written preferences.
       domains.insert(context.resourceName)
