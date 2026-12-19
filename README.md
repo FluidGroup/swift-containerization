@@ -92,6 +92,12 @@ Finish any work that can veto logout, such as saving edits, before calling `reti
 
 Use `try await runtime.replace(id)` to keep the original configuration. Pass `try await runtime.replace(id, configuration: next)` when the successor needs different settings or a fresh application-defined identity. Both forms finish retirement first. If starting the successor fails, the original stays retired and the caller can retry creation with `create`.
 
+Overlapping `replace(id)` calls share the same entry or error, even after the original entry disappears while the successor starts. A later call with the old ID throws `notFound` after a successful replacement. Other IDs and direct calls to `create` proceed independently. Never await the same replacement from its own `shutdown()` or `start()`.
+
+If either call supplies a configuration, the second throws `ContainerRuntime<SessionUIContext>.ReplacementConflict`. The runtime cannot assume that two configurations refer to the same identity. When multiple callers need one new app-defined identity, coordinate that request before calling `replace(_:configuration:)`.
+
+Cancelling the initiating caller follows the retirement rules below. Cancelling another caller leaves the shared operation running and that caller still receives its result.
+
 | Outcome | `ContainerContext.phase` | What the app can do |
 | --- | --- | --- |
 | Cancelled before marking, or the marker write failed | `.active` for a running instance | Continue using the same instance and restart any cancelled work it needs. |

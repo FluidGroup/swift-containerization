@@ -161,6 +161,8 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   /// Containers this runtime has created or restored, including retired ones. Bootstrap never erases them,
   /// because the app may still hold objects that use their storage.
   @ObservationIgnored private var usedIDs: Set<ContainerID> = []
+  /// The original entry disappears before its successor starts, so it cannot own the waiters.
+  @ObservationIgnored private var replacements: [ContainerID: Replacement] = [:]
 
   /// Creates a runtime whose containers are built by `makeInstance`.
   ///
@@ -343,31 +345,69 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     }
   }
 
+  /// Overlapping replacements cannot share an attempt when either specifies a configuration.
+  public struct ReplacementConflict: Swift.Error {
+    /// The ID of the original container.
+    public let id: ContainerID
+  }
+
+  /// One attempt, from closing the original through starting its successor.
+  @MainActor
+  private final class Replacement {
+    let keepsConfiguration: Bool
+    var waiters: [CheckedContinuation<Entry, any Swift.Error>] = []
+
+    init(keepsConfiguration: Bool) {
+      self.keepsConfiguration = keepsConfiguration
+    }
+  }
+
   /// Retires the container and creates a fresh one with the same configuration, as for logout.
   ///
+  /// Concurrent calls for the same ID share one successor or error through startup.
+  /// Cancelling the initiating caller follows the cancellation rules of `retire(_:)`.
+  /// Cancelling a waiter does not interrupt the attempt. It still receives the result.
   /// A failed retirement leaves the original entry in place and creates no replacement.
+  /// Throws `ReplacementConflict` if a replacement with an explicit configuration is in progress.
   public func replace(_ id: ContainerID) async throws -> Entry {
-    try await replace(id, makeConfiguration: { $0 })
+    try await replace(id, newConfiguration: nil)
   }
 
   /// Retires the original container and creates a fresh one with the supplied configuration.
   ///
   /// Use this when a successor needs its own app-defined identity. If retirement fails,
   /// no successor is created. A failure during creation leaves the original retired.
+  /// Throws `ReplacementConflict` if any replacement of this ID is in progress.
+  /// Configurations need not be equatable, so even identical values are exclusive.
   public func replace(_ id: ContainerID, configuration: Configuration) async throws -> Entry {
-    try await replace(id, makeConfiguration: { _ in configuration })
+    try await replace(id, newConfiguration: configuration)
   }
 
-  private func replace(
-    _ id: ContainerID,
-    makeConfiguration: (Configuration) -> Configuration
-  ) async throws -> Entry {
+  private func replace(_ id: ContainerID, newConfiguration: Configuration?) async throws -> Entry {
+    if let pending = replacements[id] {
+      guard pending.keepsConfiguration, newConfiguration == nil else {
+        throw ReplacementConflict(id: id)
+      }
+      return try await withCheckedThrowingContinuation { pending.waiters.append($0) }
+    }
     guard let entry = entry(for: id) else {
       throw ContainerRuntimeError.notFound(id)
     }
 
-    try await retire(id)
-    return try await create(makeConfiguration(entry.configuration))
+    let pending = Replacement(keepsConfiguration: newConfiguration == nil)
+    replacements[id] = pending
+    let result: Result<Entry, any Swift.Error>
+    do {
+      try await retire(id)
+      result = .success(try await create(newConfiguration ?? entry.configuration))
+    } catch {
+      result = .failure(error)
+    }
+    replacements[id] = nil
+    for waiter in pending.waiters {
+      waiter.resume(with: result)
+    }
+    return try result.get()
   }
 
   private func start(_ entry: Entry, origin: ContainerContext<Configuration>.Origin) async throws -> Instance {

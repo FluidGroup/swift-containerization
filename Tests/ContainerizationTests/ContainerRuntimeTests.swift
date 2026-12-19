@@ -661,6 +661,159 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func overlappingReplacementsShareOneSuccessor() async throws {
+    let runtime = makeRuntime()
+    let original = try await runtime.create(.init(environment: "production"))
+    var shutdown: CheckedContinuation<Void, Never>?
+    var startup: CheckedContinuation<Void, Never>?
+    Session.onShutdown = { _ in
+      await withCheckedContinuation { shutdown = $0 }
+    }
+    Session.onStart = { _ in
+      Session.onStart = nil
+      await withCheckedContinuation { startup = $0 }
+    }
+
+    let first = Task { try await runtime.replace(original.id) }
+    while shutdown == nil {
+      await Task.yield()
+    }
+    let duringShutdown = Task {
+      // The main actor enters replace before shutdown can resume.
+      shutdown?.resume()
+      return try await runtime.replace(original.id)
+    }
+    while startup == nil {
+      await Task.yield()
+    }
+    #expect(runtime.entry(for: original.id) == nil)
+    duringShutdown.cancel()
+    Task { startup?.resume() }
+    let duringStartup = try await runtime.replace(original.id)
+
+    #expect(try await first.value === duringStartup)
+    #expect(try await duringShutdown.value === duringStartup)
+    #expect(Session.shutdowns == 1)
+    #expect(Session.builds == 2)
+    #expect(runtime.entries.map(\.id) == [duringStartup.id])
+    let relaunched = makeRuntime()
+    try await relaunched.bootstrap()
+    #expect(relaunched.entries.map(\.id) == [duringStartup.id])
+
+    await #expect {
+      try await runtime.replace(original.id)
+    } throws: { error in
+      guard case ContainerRuntimeError.notFound(let id) = error else { return false }
+      return id == original.id
+    }
+  }
+
+  @Test(arguments: [true, false])
+  func replacementFailureReachesEveryCaller(duringShutdown: Bool) async throws {
+    let runtime = makeRuntime()
+    let original = try await runtime.create(.init(environment: "production"))
+    var pending: CheckedContinuation<Void, Never>?
+    if duringShutdown {
+      Session.onShutdown = { _ in
+        await withCheckedContinuation { pending = $0 }
+        throw Session.ShutdownFailure()
+      }
+    } else {
+      Session.onStart = { _ in
+        await withCheckedContinuation { pending = $0 }
+        throw Session.BuildFailure()
+      }
+    }
+
+    let first = Task { try await runtime.replace(original.id) }
+    while pending == nil {
+      await Task.yield()
+    }
+    Task { pending?.resume() }
+    if duringShutdown {
+      await #expect(throws: Session.ShutdownFailure.self) { try await runtime.replace(original.id) }
+      await #expect(throws: Session.ShutdownFailure.self) { try await first.value }
+      Session.onShutdown = nil
+      let replacement = try await runtime.replace(original.id)
+      #expect(runtime.entries.map(\.id) == [replacement.id])
+    } else {
+      await #expect(throws: Session.BuildFailure.self) { try await runtime.replace(original.id) }
+      await #expect(throws: Session.BuildFailure.self) { try await first.value }
+      #expect(runtime.entries.isEmpty)
+      await #expect(throws: ContainerRuntimeError.self) { try await runtime.replace(original.id) }
+    }
+    #expect(Session.builds == 2)
+  }
+
+  @Test
+  func cancellingTheFirstReplacementBeforeMarkingAllowsRetry() async throws {
+    let runtime = makeRuntime()
+    let session = try await create(.init(environment: "production"), in: runtime)
+    let id = session.context.id
+    var work: CheckedContinuation<Void, Never>?
+    session.context.task { @MainActor in
+      await withCheckedContinuation { work = $0 }
+    }
+    while work == nil {
+      await Task.yield()
+    }
+    let first = Task { try await runtime.replace(id) }
+    while session.context.phase == .active {
+      await Task.yield()
+    }
+
+    Task {
+      first.cancel()
+      work?.resume()
+    }
+    await #expect(throws: CancellationError.self) { try await runtime.replace(id) }
+    await #expect(throws: CancellationError.self) { try await first.value }
+    #expect(session.context.phase == .active)
+    #expect(runtime.entry(for: id)?.instance === session)
+    let replacement = try await runtime.replace(id)
+    #expect(runtime.entries.map(\.id) == [replacement.id])
+  }
+
+  @Test(arguments: [true, false])
+  func explicitConfigurationIsExclusiveOnlyForTheOriginalID(explicitFirst: Bool) async throws {
+    let runtime = makeRuntime()
+    let original = try await runtime.create(.init(environment: "staging"))
+    let other = try await runtime.create(original.configuration)
+    let next = Session.Configuration(environment: "production")
+    var startup: CheckedContinuation<Void, Never>?
+    Session.onStart = { _ in
+      Session.onStart = nil
+      await withCheckedContinuation { startup = $0 }
+    }
+    let first = Task {
+      if explicitFirst {
+        return try await runtime.replace(original.id, configuration: next)
+      }
+      return try await runtime.replace(original.id)
+    }
+    while startup == nil {
+      await Task.yield()
+    }
+
+    let independent = try await runtime.replace(other.id)
+    let created = try await runtime.create(next)
+    await #expect {
+      try await runtime.replace(original.id, configuration: next)
+    } throws: { error in
+      (error as? ContainerRuntime<Session>.ReplacementConflict)?.id == original.id
+    }
+    if explicitFirst {
+      await #expect(throws: ContainerRuntime<Session>.ReplacementConflict.self) {
+        try await runtime.replace(original.id)
+      }
+    }
+    startup?.resume()
+    let replacement = try await first.value
+    #expect(replacement.configuration == (explicitFirst ? next : original.configuration))
+    #expect(runtime.entries.map(\.id) == [replacement.id, independent.id, created.id])
+  }
+
+  @Test
   func replacementUsesTheSuppliedConfigurationAcrossLaunches() async throws {
     let runtime = makeRuntime()
     let old = try await create(.init(environment: "staging"), in: runtime)
