@@ -27,7 +27,7 @@ public protocol ContainerInstance: AnyObject, Sendable {
   ///
   /// Throwing leaves the container unavailable. Retrying retirement calls this method again on
   /// the same instance, so cleanup must be safe to repeat. After a relaunch only the cleanup
-  /// passed to `bootstrap(beforeRemoving:)` runs.
+  /// supplied to the runtime for bootstrap runs.
   func shutdown() async throws
 
 }
@@ -137,8 +137,11 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     case retiring(Task<Void, any Swift.Error>)
   }
 
-  public struct BootstrapReport {
-    /// Errors from app cleanup or storage removal. Failed removals stay marked for the next launch.
+  /// A per-call handler cannot override a configured handler or join an attempt already in progress.
+  public struct BootstrapCleanupConflict: Swift.Error {}
+
+  public struct BootstrapReport: Sendable {
+    /// Errors from app cleanup or storage removal. Failed removals stay marked for the next bootstrap.
     public let removalFailures: [ContainerID: any Swift.Error]
     /// Containers kept on disk whose configuration could not be read. They are not restored.
     public let unreadable: [ContainerID: any Swift.Error]
@@ -156,6 +159,10 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
 
   /// The directories of the containers. The runtime creates, marks and removes containers through it.
   @ObservationIgnored private let store: PersistentContainerStore
+  /// The app's cleanup for every bootstrap, including retries.
+  @ObservationIgnored private let beforeRemoving: (@Sendable (ContainerID, String) async throws -> Void)?
+  /// Non-nil while the initiating caller runs bootstrap, even when no other caller is waiting.
+  @ObservationIgnored private var bootstrapWaiters: [CheckedContinuation<BootstrapReport, any Swift.Error>]?
   /// Keeps this runtime's preferences domains separate from those of other runtimes.
   @ObservationIgnored private let namespace: String
   /// Builds the instance of a container from its context. It runs once per build.
@@ -168,22 +175,39 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
 
   /// Creates a runtime whose containers are built by `makeInstance`.
   ///
+  /// To clean up app-owned storage on every launch, use
+  /// `init(rootDirectory:namespace:beforeRemoving:makeInstance:)`.
+  public convenience init(
+    rootDirectory: ContainerRootDirectory,
+    namespace: String,
+    makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
+  ) {
+    self.init(rootDirectory: rootDirectory, namespace: namespace, beforeRemoving: nil, makeInstance: makeInstance)
+  }
+
+  /// Creates a runtime with a shared cleanup operation for `bootstrap()`.
+  ///
   /// At the next launch after retirement, `bootstrap()` clears the container's UserDefaults
-  /// suite and removes its directory. The app manages any other storage it creates.
+  /// suite and removes its directory after app cleanup succeeds.
   ///
   /// - `rootDirectory` holds one private directory per container. It is created when the first container is,
   ///   and each runtime needs its own.
   /// - `namespace` prefixes every resource name. It must not contain `+`.
+  /// - `beforeRemoving` receives the ID and resource name, even when metadata is unreadable.
+  ///   Make cleanup safe to repeat after partial deletion. Never await this runtime's bootstrap
+  ///   from inside cleanup, since bootstrap is waiting for cleanup to return.
   /// - `makeInstance` builds the object graph, such as services and stores, without waiting.
   ///   Work that awaits belongs in `ContainerInstance.start()`.
   public init(
     rootDirectory: ContainerRootDirectory,
     namespace: String,
+    beforeRemoving: (@Sendable (ContainerID, String) async throws -> Void)?,
     makeInstance: @escaping @MainActor (ContainerContext<Configuration>) throws -> Instance
   ) {
     precondition(!namespace.isEmpty && !namespace.contains("+"), "A namespace must be non-empty and must not contain '+'.")
 
     self.store = .init(rootDirectory: rootDirectory.url)
+    self.beforeRemoving = beforeRemoving
     self.namespace = namespace
     self.makeInstance = makeInstance
   }
@@ -204,10 +228,18 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   ///
   /// Clears the defaults and directories of retired containers and unfinished creations.
   /// Containers used in this launch wait for the next one. Instances are built on demand.
-  /// Use `bootstrap(beforeRemoving:)` if the app owns additional storage.
+  /// Concurrent calls on this runtime wait for one attempt and share its report or thrown error.
+  /// A later call retries marked removals and skips entries already loaded.
+  ///
+  /// Cleanup runs in the initiating task. If cleanup responds to cancellation by throwing,
+  /// that ID appears in `removalFailures`. Cancelling another caller leaves it waiting for
+  /// the shared result without cancelling cleanup.
   @discardableResult
   public func bootstrap() async throws -> BootstrapReport {
-    try await bootstrap(beforeRemoving: { _ in })
+    if bootstrapWaiters != nil {
+      return try await withCheckedThrowingContinuation { bootstrapWaiters?.append($0) }
+    }
+    return try await runBootstrap(beforeRemoving: beforeRemoving ?? { _, _ in })
   }
 
   /// Loads retained containers and lets the app clean up storage for each pending removal.
@@ -219,9 +251,38 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   /// The runtime awaits `beforeRemoving` before clearing the defaults and deleting the
   /// directory. If it throws, both remain intact and the container stays marked. Bootstrap
   /// records the error in `BootstrapReport.removalFailures` and continues with the other IDs.
+  ///
+  /// Supply this handler again on every retry. A plain `bootstrap()` can join this attempt.
+  /// Passing a handler while any bootstrap is running or when the runtime already has a handler
+  /// throws `BootstrapCleanupConflict`. For multiple callers, configure cleanup at initialization.
   @discardableResult
   public func bootstrap(
     beforeRemoving: @Sendable (ContainerID) async throws -> Void
+  ) async throws -> BootstrapReport {
+    guard self.beforeRemoving == nil, bootstrapWaiters == nil else {
+      throw BootstrapCleanupConflict()
+    }
+    return try await runBootstrap { id, _ in try await beforeRemoving(id) }
+  }
+
+  /// Keep the cleanup closure in the initiating task so callers may pass a nonescaping operation.
+  private func runBootstrap(
+    beforeRemoving: @Sendable (ContainerID, String) async throws -> Void
+  ) async throws -> BootstrapReport {
+    bootstrapWaiters = []
+    let result: Result<BootstrapReport, any Swift.Error>
+    do {
+      result = .success(try await loadEntries(beforeRemoving: beforeRemoving))
+    } catch {
+      result = .failure(error)
+    }
+    bootstrapWaiters?.forEach { $0.resume(with: result) }
+    bootstrapWaiters = nil
+    return try result.get()
+  }
+
+  private func loadEntries(
+    beforeRemoving: @Sendable (ContainerID, String) async throws -> Void
   ) async throws -> BootstrapReport {
     for id in try store.list()
     where !usedIDs.contains(id) && FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
@@ -229,8 +290,8 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     }
 
     let removalFailures = try await store.removeMarkedContainers(except: usedIDs) { id in
-      try await beforeRemoving(id)
       let name = self.resourceName(for: id)
+      try await beforeRemoving(id, name)
       UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
     }
 
