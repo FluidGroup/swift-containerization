@@ -25,7 +25,7 @@ enum DemoEnvironment: String, Codable, CaseIterable {
 @Observable
 final class SessionUIContext: ContainerInstance {
 
-  struct Configuration: Codable, Sendable {
+  struct Configuration: Codable, Sendable, Equatable {
     let environment: DemoEnvironment
   }
 
