@@ -124,6 +124,37 @@ Existing nonthrowing `shutdown()` implementations still conform. Code that calls
 
 Remove the `keychainAccessGroup` argument and any reads of `BootstrapReport.orphanFailures`. The runtime no longer scans for orphaned preferences or accesses the Keychain. If you relied on automatic credential removal, handle it in your app, including credentials left by earlier versions.
 
+## Temporary storage for tests and previews
+
+`TemporaryContainerStorage` gives each test or preview its own temporary directory and preferences namespace. Keep the fixture alive across launches. Release the runtime before opening the next one or calling `tearDown()`. Both operations cancel and drain the previous launch's context tasks. Reopening keeps retained data and skips `shutdown()`, so the next runtime can simulate a relaunch.
+
+```swift
+@MainActor
+@Test
+func relaunch() async throws {
+  let storage = try TemporaryContainerStorage()
+  do {
+    let id: ContainerID
+    do {
+      let first = try await storage.makeRuntime { TestSession(context: $0) }
+      let entry = try await first.create(.init(environment: .staging))
+      id = entry.id
+      try #require(entry.instance).context.defaults.set(42, forKey: "count")
+    }
+    let second = try await storage.makeRuntime { TestSession(context: $0) }
+    try await second.bootstrap()
+    let restored = try await second.instance(for: id)
+    #expect(restored.context.defaults.integer(forKey: "count") == 42)
+  } catch {
+    try await storage.tearDown()
+    throw error
+  }
+  try await storage.tearDown()
+}
+```
+
+For a preview, keep one fixture and runtime in the preview's state owner across view updates. When the preview ends, release the runtime and call `tearDown()` from outside any context task. A live runtime or a drain in progress causes `makeRuntime` and `tearDown` to throw `.inUse`. Supply isolated credentials, networking and analytics through your factory. Teardown only removes the fixture's directory and the preferences suites used by its contexts.
+
 ## Demo
 
 `Development/` holds an iPhone, iPad, and Mac app. Select a saved container in the sidebar or create one for an environment. The detail pane shows the selected session. On compact screens, use Back to return to the list. Each window has its own selection. Use a row’s context menu to end a container or open it in a new window on supported devices.
