@@ -137,9 +137,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     case retiring(Task<Void, any Swift.Error>)
   }
 
-  /// A per-call handler cannot override a configured handler or join an attempt already in progress.
-  public struct BootstrapCleanupConflict: Swift.Error {}
-
+  /// Per-container failures from a single cleanup and restoration attempt.
   public struct BootstrapReport: Sendable {
     /// Errors from app cleanup or storage removal. Failed removals stay marked for the next bootstrap.
     public let removalFailures: [ContainerID: any Swift.Error]
@@ -224,12 +222,16 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     "\(namespace)+\(id.rawValue)"
   }
 
-  /// Cleans up after earlier launches and loads the retained containers. Call it once at launch.
+  /// Cleans up after earlier launches and loads the retained containers.
   ///
   /// Clears the defaults and directories of retired containers and unfinished creations.
   /// Containers used in this launch wait for the next one. Instances are built on demand.
   /// Concurrent calls on this runtime wait for one attempt and share its report or thrown error.
   /// A later call retries marked removals and skips entries already loaded.
+  ///
+  /// Every attempt uses the initializer's `beforeRemoving` handler. If it throws, the
+  /// container stays marked with its files and defaults intact. Bootstrap records the
+  /// error in `BootstrapReport.removalFailures` and continues with the other IDs.
   ///
   /// Cleanup runs in the initiating task. If cleanup responds to cancellation by throwing,
   /// that ID appears in `removalFailures`. Cancelling another caller leaves it waiting for
@@ -239,40 +241,11 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     if bootstrapWaiters != nil {
       return try await withCheckedThrowingContinuation { bootstrapWaiters?.append($0) }
     }
-    return try await runBootstrap(beforeRemoving: beforeRemoving ?? { _, _ in })
-  }
 
-  /// Loads retained containers and lets the app clean up storage for each pending removal.
-  ///
-  /// At every launch, pass an idempotent operation that can handle an unfinished creation
-  /// or a retry after a partial deletion. It receives the ID even if the configuration is
-  /// unreadable. Containers used by this runtime are excluded.
-  ///
-  /// The runtime awaits `beforeRemoving` before clearing the defaults and deleting the
-  /// directory. If it throws, both remain intact and the container stays marked. Bootstrap
-  /// records the error in `BootstrapReport.removalFailures` and continues with the other IDs.
-  ///
-  /// Supply this handler again on every retry. A plain `bootstrap()` can join this attempt.
-  /// Passing a handler while any bootstrap is running or when the runtime already has a handler
-  /// throws `BootstrapCleanupConflict`. For multiple callers, configure cleanup at initialization.
-  @discardableResult
-  public func bootstrap(
-    beforeRemoving: @Sendable (ContainerID) async throws -> Void
-  ) async throws -> BootstrapReport {
-    guard self.beforeRemoving == nil, bootstrapWaiters == nil else {
-      throw BootstrapCleanupConflict()
-    }
-    return try await runBootstrap { id, _ in try await beforeRemoving(id) }
-  }
-
-  /// Keep the cleanup closure in the initiating task so callers may pass a nonescaping operation.
-  private func runBootstrap(
-    beforeRemoving: @Sendable (ContainerID, String) async throws -> Void
-  ) async throws -> BootstrapReport {
     bootstrapWaiters = []
     let result: Result<BootstrapReport, any Swift.Error>
     do {
-      result = .success(try await loadEntries(beforeRemoving: beforeRemoving))
+      result = .success(try await loadEntries())
     } catch {
       result = .failure(error)
     }
@@ -281,17 +254,15 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     return try result.get()
   }
 
-  private func loadEntries(
-    beforeRemoving: @Sendable (ContainerID, String) async throws -> Void
-  ) async throws -> BootstrapReport {
+  private func loadEntries() async throws -> BootstrapReport {
     for id in try store.list()
     where !usedIDs.contains(id) && FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
       try store.markAsRemoval(id)
     }
 
-    let removalFailures = try await store.removeMarkedContainers(except: usedIDs) { id in
+    let removalFailures = try await store.removeMarkedContainers(except: usedIDs) { [beforeRemoving] id in
       let name = self.resourceName(for: id)
-      try await beforeRemoving(id, name)
+      try await beforeRemoving?(id, name)
       UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
     }
 
