@@ -20,6 +20,58 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func onlyTheLastUserCanRetire() async throws {
+    let owner = makeRuntime()
+    let id = try await owner.create(.init(environment: "production")).id
+    let stale = makeRuntime()
+    try await stale.bootstrap()
+
+    do {
+      let peer = makeRuntime()
+      try await peer.bootstrap()
+      _ = try await peer.instance(for: id)
+      for runtime in [owner, peer, stale] {
+        do {
+          try await runtime.retire(id)
+          Issue.record("Retirement succeeded while another runtime was using the container")
+        } catch ContainerRuntimeError.inUse(let busy) {
+          #expect(busy == id)
+        }
+      }
+      #expect(Session.shutdowns == 0)
+      #expect(try await peer.instance(for: id).context.phase == .active)
+    }
+
+    try await owner.retire(id)
+    await #expect(throws: PersistentContainerStore.Error.markedAsRemoval(id)) {
+      try await stale.instance(for: id)
+    }
+    #expect(Session.shutdowns == 1)
+  }
+
+  @Test
+  func bootstrapSkipsLiveCreationAndShutdown() async throws {
+    let runtime = makeRuntime()
+    let peer = makeRuntime()
+    Session.onStart = { session in
+      let report = try await peer.bootstrap()
+      #expect(report.unreadable.isEmpty)
+      #expect(peer.entries.isEmpty)
+      #expect(FileManager.default.fileExists(atPath: session.context.directory.path))
+    }
+    let id = try await runtime.create(.init(environment: "production")).id
+    try await peer.bootstrap()
+    #expect(peer.entries.map(\.id) == [id])
+    Session.onShutdown = { session in
+      let report = try await self.makeRuntime().bootstrap()
+      #expect(report.removalFailures.isEmpty)
+      #expect(FileManager.default.fileExists(atPath: session.context.directory.path))
+    }
+    try await runtime.retire(id)
+    Session.onShutdown = nil
+  }
+
+  @Test
   func restoresAContainerAfterRelaunch() async throws {
     let session = try await create(.init(environment: "production"), in: makeRuntime())
     #expect(session.context.origin == .created)
@@ -87,6 +139,14 @@ final class ContainerRuntimeTests {
     }
     let first = Task { try await relaunched.bootstrap() }
     await cleanup.waitForRemoval()
+
+    let other = makeRuntime { id, _ in
+      await cleanup.record(id)
+    }
+    let report = try await other.bootstrap()
+    #expect(report.removalFailures.isEmpty)
+    #expect(other.entries.isEmpty)
+    #expect(await cleanup.ids == [id])
 
     // The main-actor task resumes cleanup after the second call joins this attempt.
     Task { await cleanup.resumeRemoval() }
@@ -467,17 +527,23 @@ final class ContainerRuntimeTests {
 
   @Test
   func aRelaunchCleansUpFailedShutdownWithoutRestoringTheInstance() async throws {
-    let runtime = makeRuntime()
-    let context = try await create(.init(environment: "staging"), in: runtime).context
-    Session.onShutdown = { _ in
-      throw Session.ShutdownFailure()
-    }
-
-    for _ in 0..<2 {
-      await #expect(throws: Session.ShutdownFailure.self) {
-        try await runtime.retire(context.id)
+    let context: ContainerContext<Session.Configuration>
+    do {
+      let runtime = makeRuntime()
+      context = try await create(.init(environment: "staging"), in: runtime).context
+      Session.onShutdown = { _ in
+        throw Session.ShutdownFailure()
       }
-      #expect(context.phase == .shutdownFailed)
+
+      for _ in 0..<2 {
+        await #expect(throws: Session.ShutdownFailure.self) {
+          try await runtime.retire(context.id)
+        }
+        #expect(context.phase == .shutdownFailed)
+      }
+
+      try await makeRuntime().bootstrap()
+      #expect(FileManager.default.fileExists(atPath: context.directory.path))
     }
 
     let cleanup = RemovalProbe()
