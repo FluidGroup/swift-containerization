@@ -146,6 +146,11 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     public let unreadable: [ContainerID: any Swift.Error]
   }
 
+  /// Per-container failures encountered while refreshing the list.
+  public struct RefreshReport: Sendable {
+    public let unreadable: [ContainerID: any Swift.Error]
+  }
+
   private struct Metadata: Codable {
     /// When the container was created.
     let createdAt: Date
@@ -228,7 +233,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   /// Clears the defaults and directories of retired containers and unfinished creations.
   /// Containers used in this launch wait for the next one. Instances are built on demand.
   /// Concurrent calls on this runtime wait for one attempt and share its report or thrown error.
-  /// A later call retries marked removals and skips entries already loaded.
+  /// A later call retries marked removals and reconciles the retained entries.
   ///
   /// Every attempt uses the initializer's `beforeRemoving` handler. If it throws, the
   /// container stays marked with its files and defaults intact. Bootstrap records the
@@ -278,38 +283,60 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
     }
 
+    let report = reconcile(try store.list(), removeEmptyDirectories: true)
+    return .init(removalFailures: removalFailures, unreadable: report.unreadable)
+  }
+
+  /// Reconciles entries with persistent storage without starting instances or running cleanup.
+  /// Existing entries retain their identity. Containers in use by this runtime stay attached
+  /// even during retirement or a failed shutdown. The list is a snapshot, not a reservation.
+  @discardableResult
+  public func refresh() async throws -> RefreshReport {
+    reconcile(try store.list(), removeEmptyDirectories: false)
+  }
+
+  private func reconcile(_ ids: [ContainerID], removeEmptyDirectories: Bool) -> RefreshReport {
+    let existing = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
+    var loaded = entries.filter { leases[$0.id] != nil }
     var unreadable: [ContainerID: any Swift.Error] = [:]
-    var loaded: [Entry] = []
-    for id in try store.list() where !usedIDs.contains(id) {
+
+    for id in ids where leases[id] == nil {
       do {
         let lease = try store.access(id, exclusive: false, current: nil)
         defer { try? lease.close() }
         guard !FileManager.default.fileExists(atPath: preparingMarker(for: id).path) else { continue }
+        if let entry = existing[id] {
+          loaded.append(entry)
+          continue
+        }
         let data = try Data(contentsOf: metadataURL(for: id))
         let metadata = try JSONDecoder().decode(Metadata.self, from: data)
-        loaded.append(
-          .init(id: id, configuration: metadata.configuration, createdAt: metadata.createdAt)
-        )
-      } catch ContainerRuntimeError.inUse, POSIXError.ENOENT,
-        PersistentContainerStore.Error.markedAsRemoval, PersistentContainerStore.Error.notFound {
+        loaded.append(.init(id: id, configuration: metadata.configuration, createdAt: metadata.createdAt))
+      } catch ContainerRuntimeError.inUse {
+        // A peer may still abort retirement before writing its marker.
+        if let entry = existing[id] { loaded.append(entry) }
+      } catch POSIXError.ENOENT, PersistentContainerStore.Error.markedAsRemoval,
+        PersistentContainerStore.Error.notFound {
         continue
       } catch {
-        // A crash can leave just the directory before the first marker is written
-        // or after the last marker is deleted. Only rmdir can safely require emptiness.
-        if (error as? CocoaError)?.code == .fileReadNoSuchFile,
+        // Only bootstrap may reclaim empty directories left behind by a crash.
+        if removeEmptyDirectories, (error as? CocoaError)?.code == .fileReadNoSuchFile,
           UUID(uuidString: id.rawValue)?.uuidString == id.rawValue,
           let lease = try? store.access(id, exclusive: true, current: nil),
           withExtendedLifetime(lease, { rmdir(containerDirectory(for: id).path) == 0 }) {
           continue
         }
+        if let entry = existing[id] { loaded.append(entry) }
         unreadable[id] = error
       }
     }
 
     usedIDs.formUnion(loaded.map(\.id))
-    entries += loaded.sorted { $0.createdAt < $1.createdAt }
-
-    return .init(removalFailures: removalFailures, unreadable: unreadable)
+    loaded.sort { $0.createdAt < $1.createdAt }
+    if !entries.elementsEqual(loaded, by: { $0 === $1 }) {
+      entries = loaded
+    }
+    return .init(unreadable: unreadable)
   }
 
   /// Creates a container, builds its instance, and returns its running entry.

@@ -20,6 +20,33 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func refreshReconcilesPeersWithoutCleanupOrStartingInstances() async throws {
+    let peer = makeRuntime()
+    let observer = makeRuntime { _, _ in Issue.record("Refresh ran cleanup") }
+    try await observer.bootstrap()
+    let first = try await peer.create(.init(environment: "production"))
+    try await observer.refresh()
+    let idle = try #require(observer.entry(for: first.id))
+    let own = try await observer.create(.init(environment: "staging"))
+    let last = try await peer.create(.init(environment: "production"))
+    try await observer.refresh()
+    #expect(observer.entries.map(\.id) == [first.id, own.id, last.id])
+    #expect(observer.entry(for: first.id) === idle)
+    #expect(observer.entry(for: own.id) === own)
+    #expect(Session.builds == 3)
+
+    try await peer.retire(first.id)
+    let store = PersistentContainerStore(rootDirectory: root)
+    try await observer.refresh()
+    #expect(observer.entries.map(\.id) == [own.id, last.id])
+    #expect(FileManager.default.fileExists(atPath: store.containerDirectory(for: first.id).path))
+    try await peer.retire(last.id)
+    try await makeRuntime().bootstrap()
+    try await observer.bootstrap()
+    #expect(observer.entries.map(\.id) == [own.id])
+  }
+
+  @Test
   func onlyTheLastUserCanRetire() async throws {
     let owner = makeRuntime()
     let id = try await owner.create(.init(environment: "production")).id
@@ -54,6 +81,8 @@ final class ContainerRuntimeTests {
     let runtime = makeRuntime()
     let peer = makeRuntime()
     Session.onStart = { session in
+      try await peer.refresh()
+      #expect(peer.entries.isEmpty)
       let report = try await peer.bootstrap()
       #expect(report.unreadable.isEmpty)
       #expect(peer.entries.isEmpty)
@@ -63,6 +92,8 @@ final class ContainerRuntimeTests {
     try await peer.bootstrap()
     #expect(peer.entries.map(\.id) == [id])
     Session.onShutdown = { session in
+      try await peer.refresh()
+      #expect(peer.entries.isEmpty)
       let report = try await self.makeRuntime().bootstrap()
       #expect(report.removalFailures.isEmpty)
       #expect(FileManager.default.fileExists(atPath: session.context.directory.path))
@@ -398,6 +429,9 @@ final class ContainerRuntimeTests {
     let relaunched = makeRuntime { _, _ in
       Issue.record("Cleanup already ran before the marker disappeared.")
     }
+    let refresh = try await relaunched.refresh()
+    #expect(refresh.unreadable[context.id] != nil)
+    #expect(FileManager.default.fileExists(atPath: directory.path))
     let report = try await relaunched.bootstrap()
 
     #expect(report.unreadable.isEmpty)
@@ -489,6 +523,8 @@ final class ContainerRuntimeTests {
       try await runtime.replace(context.id)
     }
 
+    try await runtime.refresh()
+    #expect(runtime.entry(for: context.id) === entry)
     guard case .shutdownFailed(let error) = entry.phase else {
       Issue.record("A failed shutdown must remain available for retry.")
       return
