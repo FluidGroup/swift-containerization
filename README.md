@@ -95,6 +95,8 @@ Retirement and replacement require exclusive access. If another runtime is using
 
 Bootstrap skips active creations and containers undergoing retirement or cleanup. Cleanup holds exclusive access through the app callback and file deletion. All processes sharing the root must participate in this locking protocol.
 
+Call `try await runtime.refresh()` when presenting the container list. It discovers new containers, drops retired or deleted idle entries and keeps the same objects for retained entries. It never starts instances, deletes storage or invokes `beforeRemoving`. Inspect the returned report’s `unreadable` dictionary for individual failures. Only `bootstrap()` performs cleanup before reconciling the list.
+
 ## Retirement and retry
 
 Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside the container’s own tasks. The runtime closes admission, cancels those tasks, waits for them to finish, then writes the removal marker. Only then does it call `shutdown()` on a running instance.
