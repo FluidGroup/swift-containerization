@@ -24,7 +24,7 @@ struct PersistentContainerStore: Sendable {
   private static let removalMarkerName = ".removal-marker"
 
   /// The directory that holds one subdirectory per container, named by its ID.
-  private let rootDirectory: URL
+  let rootDirectory: URL
 
   init(rootDirectory: URL) {
     self.rootDirectory = rootDirectory
@@ -149,8 +149,13 @@ struct PersistentContainerStore: Sendable {
         guard try entry(for: id) == .markedContainer else {
           continue
         }
+        let lease = try coordinated { try acquire(id, exclusive: true, current: nil) }
+        defer { try? lease.close() }
+        guard try entry(for: id) == .markedContainer else { continue }
         try await beforeRemoving(id)
         try deleteMarkedContainer(id)
+      } catch ContainerRuntimeError.inUse, POSIXError.ENOENT {
+        continue
       } catch {
         failures[id] = error
       }

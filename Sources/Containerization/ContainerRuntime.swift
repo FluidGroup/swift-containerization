@@ -43,6 +43,7 @@ extension ContainerInstance {
 }
 
 public enum ContainerRuntimeError: Swift.Error {
+  case inUse(ContainerID)
   case notFound(ContainerID)
   case retiring(ContainerID)
   case shutdownFailed(ContainerID)
@@ -189,7 +190,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   /// suite and removes its directory after app cleanup succeeds.
   ///
   /// - `rootDirectory` holds one private directory per container. It is created when the first container is,
-  ///   and each runtime needs its own.
+  ///   and runtimes sharing a root must use the same namespace.
   /// - `namespace` prefixes every resource name. It must not contain `+`.
   /// - `beforeRemoving` receives the ID and resource name, even when metadata is unreadable.
   ///   Make cleanup safe to repeat after partial deletion. Never await this runtime's bootstrap
@@ -254,10 +255,21 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     return try result.get()
   }
 
+  @ObservationIgnored private var leases: [ContainerID: FileHandle] = [:]
+
   private func loadEntries() async throws -> BootstrapReport {
     for id in try store.list()
     where !usedIDs.contains(id) && FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
-      try store.markAsRemoval(id)
+      do {
+        let lease = try store.access(id, exclusive: true, current: nil)
+        defer { try? lease.close() }
+        if FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
+          try store.markAsRemoval(id)
+        }
+      } catch ContainerRuntimeError.inUse, POSIXError.ENOENT,
+        PersistentContainerStore.Error.markedAsRemoval, PersistentContainerStore.Error.notFound {
+        continue
+      }
     }
 
     let removalFailures = try await store.removeMarkedContainers(except: usedIDs) { [beforeRemoving] id in
@@ -270,17 +282,24 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     var loaded: [Entry] = []
     for id in try store.list() where !usedIDs.contains(id) {
       do {
+        let lease = try store.access(id, exclusive: false, current: nil)
+        defer { try? lease.close() }
+        guard !FileManager.default.fileExists(atPath: preparingMarker(for: id).path) else { continue }
         let data = try Data(contentsOf: metadataURL(for: id))
         let metadata = try JSONDecoder().decode(Metadata.self, from: data)
         loaded.append(
           .init(id: id, configuration: metadata.configuration, createdAt: metadata.createdAt)
         )
+      } catch ContainerRuntimeError.inUse, POSIXError.ENOENT,
+        PersistentContainerStore.Error.markedAsRemoval, PersistentContainerStore.Error.notFound {
+        continue
       } catch {
         // A crash can leave just the directory before the first marker is written
         // or after the last marker is deleted. Only rmdir can safely require emptiness.
         if (error as? CocoaError)?.code == .fileReadNoSuchFile,
           UUID(uuidString: id.rawValue)?.uuidString == id.rawValue,
-          rmdir(containerDirectory(for: id).path) == 0 {
+          let lease = try? store.access(id, exclusive: true, current: nil),
+          withExtendedLifetime(lease, { rmdir(containerDirectory(for: id).path) == 0 }) {
           continue
         }
         unreadable[id] = error
@@ -296,12 +315,18 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   /// Creates a container, builds its instance, and returns its running entry.
   /// If building fails, the container is marked for removal.
   public func create(_ configuration: Configuration) async throws -> Entry {
-    let location = try store.create()
+    try FileManager.default.createDirectory(at: store.rootDirectory, withIntermediateDirectories: true)
+    let location = try store.coordinated {
+      let location = try store.create()
+      let lease = try store.acquire(location.id, exclusive: false, current: nil)
+      try Data().write(to: preparingMarker(for: location.id))
+      leases[location.id] = lease
+      return location
+    }
     usedIDs.insert(location.id)
     let createdAt = Date()
 
     do {
-      try Data().write(to: preparingMarker(for: location.id))
       try FileManager.default.createDirectory(
         at: dataDirectory(for: location.id),
         withIntermediateDirectories: false,
@@ -312,6 +337,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
         .write(to: metadataURL(for: location.id), options: .atomic)
     } catch {
       try? store.markAsRemoval(location.id)
+      leases[location.id] = nil
       throw error
     }
 
@@ -363,6 +389,9 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     }
 
     try Task.checkCancellation()
+    if entry.pendingShutdown == nil {
+      leases[id] = try store.access(id, exclusive: true, current: leases[id])
+    }
     let previous = entry.phase
     entry.phase = .retiring
     entry.context?.beginClosing()
@@ -468,6 +497,9 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     if case .starting(let build) = entry.work {
       task = build
     } else {
+      if origin == .restored {
+        leases[entry.id] = try store.access(entry.id, exclusive: false, current: nil)
+      }
       let context = ContainerContext(
         id: entry.id,
         origin: origin,
@@ -515,6 +547,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     } catch {
       if isCurrentBuild(task, of: entry) {
         entry.work = nil
+        leases[entry.id] = nil
         entry.phase = .failed(error)
       }
       throw error
@@ -563,6 +596,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       entry.pendingShutdown = nil
     }
 
+    leases[entry.id] = nil
     entry.context?.finishClosing()
     entries.removeAll { $0 === entry }
   }
@@ -590,6 +624,13 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       try Task.checkCancellation()
       try store.markAsRemoval(entry.id)
     } catch {
+      if case .running = resumePhase {
+        leases[entry.id] = try store.coordinated {
+          try store.acquire(entry.id, exclusive: false, current: leases[entry.id])
+        }
+      } else {
+        leases[entry.id] = nil
+      }
       entry.context?.cancelClosing()
       entry.phase = resumePhase
       throw error

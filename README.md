@@ -87,6 +87,14 @@ The trailing closure passed to `ContainerRuntime` builds every instance: for a n
 
 Use `context.origin` in the factory to decide when to initialize app-owned storage. A fresh container from `create` or `replace` has origin `.created`. Reopening a retained container after `bootstrap` gives `.restored`, including on a retry after a failed start. This lets the factory report missing data on restore instead of silently creating a new account.
 
+## Sharing a root across processes
+
+Runtimes with the same root, namespace and configuration format can open the same container concurrently. Each runtime holds a shared directory lock while starting and running its instance. Keep the runtime alive while using its instances. The app coordinates concurrent writes to its own files and settings.
+
+Retirement and replacement require exclusive access. If another runtime is using the container, the call throws `ContainerRuntimeError.inUse(id)` before closing admission or cancelling work. Retry after the other runtime exits. A failed shutdown keeps exclusive access until retry succeeds or the runtime is released.
+
+Bootstrap skips active creations and containers undergoing retirement or cleanup. Cleanup holds exclusive access through the app callback and file deletion. All processes sharing the root must participate in this locking protocol.
+
 ## Retirement and retry
 
 Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside the container’s own tasks. The runtime closes admission, cancels those tasks, waits for them to finish, then writes the removal marker. Only then does it call `shutdown()` on a running instance.
