@@ -84,7 +84,7 @@ public final class ContainerContext<Configuration: Sendable> {
     guard phase == .active else {
       return nil
     }
-    return taskBoard.task(key: key, mode: mode, operation)
+    return taskBoard.task(key: key, mode: mode, priority: .userInitiated, operation)
   }
 
   /// Runs `body` only while the container is active. Use it where a result commits to shared state.
