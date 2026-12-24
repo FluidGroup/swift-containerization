@@ -6,7 +6,7 @@ Run several copies of an app's body side by side, each with its own configuratio
 
 Retirement stops the work and removes the entry once shutdown succeeds. At the next launch, `bootstrap()` clears the settings and removes the directory for each container marked for removal. Your app handles storage outside the directory and defaults suite, including Keychain items.
 
-Work started with `containerContext.task` runs on [swift-concurrency-task-manager](https://github.com/VergeGroup/swift-concurrency-task-manager). Pass `key` and `mode` to control overlapping work, such as `task(key: "refresh", mode: .discardIfBusy)`. Retirement cancels all of it and waits for it to finish.
+Work started with `containerContext.task` runs on a private [Swift Task Board](https://github.com/VergeGroup/swift-task-board) for each context. Each call gets a unique key by default. Pass a string `key` and a `TaskBoard.Mode` to control overlapping work, such as `task(key: "refresh", mode: .discardIfBusy)`. Retirement cancels queued and running work and waits for cleanup to finish.
 
 ## Usage
 

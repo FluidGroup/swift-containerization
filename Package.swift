@@ -15,13 +15,13 @@ let package = Package(
     ),
   ],
   dependencies: [
-    .package(url: "https://github.com/VergeGroup/swift-concurrency-task-manager.git", from: "4.0.0"),
+    .package(url: "https://github.com/VergeGroup/swift-task-board.git", from: "2.0.0"),
   ],
   targets: [
     .target(
       name: "Containerization",
       dependencies: [
-        .product(name: "ConcurrencyTaskManager", package: "swift-concurrency-task-manager"),
+        .product(name: "TaskBoard", package: "swift-task-board"),
       ]
     ),
     .testTarget(

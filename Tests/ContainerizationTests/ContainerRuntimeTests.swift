@@ -718,6 +718,47 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func unkeyedTasksAreIndependentAndExplicitKeysReplaceByDefault() async throws {
+    let runtime = makeRuntime()
+    let context = try await create(.init(environment: "production"), in: runtime).context
+    let first = try #require(context.task { @MainActor in 1 })
+    let second = try #require(context.task { @MainActor in 2 })
+    #expect(try await first.value == 1)
+    #expect(try await second.value == 2)
+
+    let probe = WorkProbe()
+    let previous = try #require(context.task(key: "load") {
+      await probe.start()
+      try await Task.sleep(for: .seconds(60))
+    })
+    await probe.waitUntilStarted()
+    let replacement = try #require(context.task(key: "load") { 3 })
+    #expect(try await replacement.value == 3)
+    await #expect(throws: CancellationError.self) { try await previous.value }
+  }
+
+  @Test
+  func retirementCancelsQueuedWorkBeforeItCanStart() async throws {
+    let runtime = makeRuntime()
+    let context = try await create(.init(environment: "production"), in: runtime).context
+    let probe = WorkProbe()
+    context.task(key: "save") {
+      await probe.start()
+      try? await Task.sleep(for: .seconds(60))
+      await probe.finish()
+    }
+    await probe.waitUntilStarted()
+    let queued = try #require(context.task(key: "save", mode: .waitForExisting) {
+      Issue.record("Queued work must not start during retirement.")
+    })
+
+    try await runtime.retire(context.id)
+
+    #expect(await probe.isFinished)
+    await #expect(throws: CancellationError.self) { try await queued.value }
+  }
+
+  @Test
   func retirementAwaitsWorkThatNewerWorkReplaced() async throws {
     let runtime = makeRuntime()
     let context = try await create(.init(environment: "production"), in: runtime).context
