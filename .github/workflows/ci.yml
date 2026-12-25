@@ -16,7 +16,7 @@ concurrency:
 jobs:
   swift:
     name: Swift package tests
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6

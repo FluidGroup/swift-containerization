@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.4
 
 import PackageDescription
 
@@ -15,7 +15,7 @@ let package = Package(
     ),
   ],
   dependencies: [
-    .package(url: "https://github.com/VergeGroup/swift-task-board.git", from: "2.0.0"),
+    .package(url: "https://github.com/VergeGroup/swift-task-board.git", from: "3.0.0"),
   ],
   targets: [
     .target(

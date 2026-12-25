@@ -10,6 +10,8 @@ Work started with `containerContext.task` runs on a private [Swift Task Board](h
 
 ## Usage
 
+Use Swift 6.4 or later with Swift Task Board 3.x.
+
 ```swift
 import Containerization
 

@@ -1,13 +1,13 @@
 {
-  "originHash" : "526749624d5e3870d2f3f5107875a9df15ce7af26711ff9e4b1bf147485fbc66",
+  "originHash" : "0d0ab1aedfaba9f6f1abf1fcf92dbc4ba7e7b017ac6b0d627f8a84585c43a939",
   "pins" : [
     {
-      "identity" : "swift-concurrency-task-manager",
+      "identity" : "swift-task-board",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/VergeGroup/swift-concurrency-task-manager.git",
+      "location" : "https://github.com/VergeGroup/swift-task-board.git",
       "state" : {
-        "revision" : "2e9ad7f95b79b078eb5749abe6510692f2d33513",
-        "version" : "4.0.0"
+        "revision" : "ec2e1ffc1f8bce900eccd7dfe348e4998bd60f72",
+        "version" : "3.0.0"
       }
     }
   ],
