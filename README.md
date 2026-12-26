@@ -6,7 +6,7 @@ Run several copies of an app's body side by side, each with its own configuratio
 
 Retirement shuts the instance down and removes the entry once shutdown succeeds. At the next launch, `bootstrap()` clears the settings and removes the directory for each container marked for removal. Your app handles storage outside the directory and defaults suite, including Keychain items.
 
-The app owns its tasks and picks how to manage them. Cancel them and wait for them in `shutdown()`, and use `containerContext.ifActive` where a late result would commit to shared state. The package has no dependencies.
+The runtime doesn't track the app's tasks. If async work must end before the container does, [keep the tasks and wait for them in `shutdown()`](#waiting-for-async-work-in-shutdown).
 
 ## Usage
 
@@ -39,7 +39,6 @@ final class SessionUIContext: ContainerInstance {
 
   /// Retirement has already been committed. This may run more than once.
   func shutdown() async throws {
-    await services.cancelRefresh()
     try await services.eraseCredentialsIfPresent()
   }
 
@@ -50,26 +49,15 @@ final class SessionUIContext: ContainerInstance {
 final class SessionServices {
 
   private let containerContext: ContainerContext<SessionUIContext.Configuration>
-  private var refreshTask: Task<Void, any Error>?
 
   init(containerContext: ContainerContext<SessionUIContext.Configuration>) {
     self.containerContext = containerContext
   }
 
-  func refresh() {
-    guard containerContext.phase == .active, refreshTask == nil else { return }
-    refreshTask = Task {
-      defer { refreshTask = nil }
-      let profile = try await fetchProfile()
-      containerContext.ifActive {
-        // Store the profile only if the session is still alive.
-      }
+  func storeProfile(_ profile: Profile) {
+    containerContext.ifActive {
+      // Store the profile only if the session is still alive.
     }
-  }
-
-  func cancelRefresh() async {
-    refreshTask?.cancel()
-    _ = await refreshTask?.result
   }
 
 }
@@ -96,6 +84,80 @@ The trailing closure passed to `ContainerRuntime` builds every instance: for a n
 
 Use `context.origin` in the factory to decide when to initialize app-owned storage. A fresh container from `create` or `replace` has origin `.created`. Reopening a retained container after `bootstrap` gives `.restored`, including on a retry after a failed start. This lets the factory report missing data on restore instead of silently creating a new account.
 
+## Waiting for async work in shutdown
+
+The runtime awaits `shutdown()` before it removes the entry or, in `replace(_:)`, starts the successor. It doesn't know about tasks the app started. To end async work together with the container, keep its `Task`, then cancel it and wait for it in `shutdown()`.
+
+```swift
+@MainActor
+final class SessionUIContext: ContainerInstance {
+
+  struct Configuration: Codable, Sendable, Equatable {}
+
+  private let containerContext: ContainerContext<Configuration>
+  private var refreshTask: Task<Void, any Error>?
+
+  init(containerContext: ContainerContext<Configuration>) {
+    self.containerContext = containerContext
+  }
+
+  func refresh() {
+    guard containerContext.phase == .active, refreshTask == nil else { return }
+    refreshTask = Task {
+      defer { refreshTask = nil }
+      try await fetchProfile()
+    }
+  }
+
+  func shutdown() async throws {
+    refreshTask?.cancel()
+    _ = await refreshTask?.result
+    // No refresh is running from here on. Erase credentials and other storage.
+  }
+
+}
+```
+
+- Check `phase` before starting work, so nothing new starts once retirement begins.
+- Cancellation is cooperative. Waiting for the result is what guarantees that the work has ended.
+- Use `containerContext.ifActive` where a late result would commit to shared state.
+- A failed `start()` skips `shutdown()`. Cancel and await its tasks before throwing.
+
+### Managing several tasks
+
+With more than a few tasks, a library can keep them for you. [swift-task-board](https://github.com/VergeGroup/swift-task-board) groups work by key, controls overlapping submissions, and cancels and awaits everything at once. Add it to your app's dependencies. This package doesn't depend on it.
+
+```swift
+import TaskBoard
+
+@MainActor
+final class SessionUIContext: ContainerInstance {
+
+  struct Configuration: Codable, Sendable, Equatable {}
+
+  private let containerContext: ContainerContext<Configuration>
+  private let tasks = TaskBoard()
+
+  init(containerContext: ContainerContext<Configuration>) {
+    self.containerContext = containerContext
+  }
+
+  func refresh() {
+    guard containerContext.phase == .active else { return }
+    tasks.task(key: "refresh", mode: .discardIfBusy) {
+      try await fetchProfile()
+    }
+  }
+
+  func shutdown() async throws {
+    tasks.cancelAll()
+    await tasks.waitForAll()
+    // Erase credentials and other storage.
+  }
+
+}
+```
+
 ## Sharing a root across processes
 
 Runtimes with the same root, namespace and configuration format can open the same container concurrently. Each runtime holds a shared directory lock while starting and running its instance. Keep the runtime alive while using its instances. The app coordinates concurrent writes to its own files and settings.
@@ -108,7 +170,7 @@ Call `try await runtime.refresh()` when presenting the container list. It discov
 
 ## Retirement and retry
 
-Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside any task that `shutdown()` waits for. The runtime closes the context, then writes the removal marker. Only then does it call `shutdown()` on a running instance, which cancels the app’s tasks and waits for them. The runtime doesn’t track them.
+Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside any task that `shutdown()` waits for. The runtime closes the context, then writes the removal marker. Only then does it call `shutdown()` on a running instance, which can [wait for the app’s async work](#waiting-for-async-work-in-shutdown).
 
 Use `try await runtime.replace(id)` to keep the original configuration. Pass `try await runtime.replace(id, configuration: next)` when the successor needs different settings or a fresh application-defined identity. Both forms finish retirement first. If starting the successor fails, the original stays retired and the caller can retry creation with `create`.
 
@@ -150,7 +212,7 @@ If deletion stops midway, the removal marker stays in place until the other file
 
 ## Upgrading from 0.5.0
 
-`ContainerContext.task(key:mode:_:)` is gone, along with the dependency on swift-concurrency-task-manager. Keep a `Task`, or a task manager of your choice, in the object that starts the work.
+`ContainerContext.task(key:mode:_:)` is gone, along with the dependency on swift-concurrency-task-manager. Manage tasks in the app instead, as described in [Waiting for async work in shutdown](#waiting-for-async-work-in-shutdown).
 
 - Cancel the work and wait for it in `shutdown()`. The runtime used to do this before writing the removal marker. `shutdown()` runs after the marker, so finish anything that can veto retirement before calling `retire(_:)` or `replace(_:)`.
 - Do the same before throwing from `start()`, because a failed start skips `shutdown()`.
