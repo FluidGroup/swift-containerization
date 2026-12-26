@@ -11,17 +11,19 @@ struct PersistentContainerStore: Sendable {
     /// A file or symbolic link occupies the container's path.
     case notADirectory(ContainerID)
     case markedAsRemoval(ContainerID)
+    case invalidMetadataFile(ContainerID)
   }
 
   private enum Entry {
     case missing
     case container
-    case markedContainer
+    case markedContainer(keepUntilLast: String)
+    case unreadable(any Swift.Error)
     case foreign
   }
 
-  /// Reserved name of the empty file that marks a container for removal.
-  private static let removalMarkerName = ".removal-marker"
+  private static let metadataName = "container.json"
+  private static let legacyMarkers = [".removal-marker", "preparing"]
 
   /// The directory that holds one subdirectory per container, named by its ID.
   let rootDirectory: URL
@@ -63,7 +65,7 @@ struct PersistentContainerStore: Sendable {
       )
     } catch let error as CocoaError where error.code == .fileWriteFileExists {
       switch try entry(for: id) {
-      case .container, .missing:
+      case .container, .missing, .unreadable:
         throw Error.alreadyExists(id)
       case .markedContainer:
         throw Error.markedAsRemoval(id)
@@ -80,6 +82,8 @@ struct PersistentContainerStore: Sendable {
     switch try entry(for: id) {
     case .container:
       return .init(id: id, directory: directory(for: id))
+    case .unreadable(let error):
+      throw error
     case .missing:
       throw Error.notFound(id)
     case .markedContainer:
@@ -108,24 +112,30 @@ struct PersistentContainerStore: Sendable {
   ///
   /// A missing root is an empty inventory. An unreadable root throws.
   func list() throws -> [ContainerID] {
-    try candidateIDs().filter { try entry(for: $0) == .container }
+    try candidateIDs().filter { id in
+      switch try entry(for: id) {
+      case .container, .unreadable:
+        // Report individual metadata errors when opening the container.
+        return true
+      case .foreign, .missing, .markedContainer:
+        return false
+      }
+    }
   }
 
-  /// Marks a container for removal. Its data stays in place until `removeMarkedContainers()` runs.
-  ///
-  /// The mark cannot be withdrawn. Marking an already marked container does nothing.
-  func markAsRemoval(_ id: ContainerID) throws {
-    switch try entry(for: id) {
-    case .container:
-      // A failed write must not leave a marker when the runtime reopens the context.
-      try Data().write(to: removalMarker(for: id), options: .atomic)
-    case .markedContainer:
-      break
-    case .missing:
-      throw Error.notFound(id)
-    case .foreign:
-      throw Error.notADirectory(id)
+  func metadataURL(for id: ContainerID) -> URL {
+    directory(for: id).appending(path: Self.metadataName, directoryHint: .notDirectory)
+  }
+
+  func writeMetadata<Configuration>(_ metadata: ContainerMetadata<Configuration>, for id: ContainerID) throws {
+    if metadata.state == .pendingRemoval {
+      do {
+        _ = try load(id)
+      } catch Error.markedAsRemoval {
+        return
+      }
     }
+    try JSONEncoder().encode(metadata).write(to: metadataURL(for: id), options: .atomic)
   }
 
   /// Deletes every container marked for removal. Call it at launch; it runs off the caller's actor.
@@ -146,14 +156,12 @@ struct PersistentContainerStore: Sendable {
 
     for id in try candidateIDs() where !keptIDs.contains(id) {
       do {
-        guard try entry(for: id) == .markedContainer else {
-          continue
-        }
+        guard case .markedContainer = try entry(for: id) else { continue }
         let lease = try coordinated { try acquire(id, exclusive: true, current: nil) }
         defer { try? lease.close() }
-        guard try entry(for: id) == .markedContainer else { continue }
+        guard case .markedContainer(let last) = try entry(for: id) else { continue }
         try await beforeRemoving(id)
-        try deleteMarkedContainer(id)
+        try deleteMarkedContainer(id, keeping: last)
       } catch ContainerRuntimeError.inUse, POSIXError.ENOENT {
         continue
       } catch {
@@ -164,12 +172,12 @@ struct PersistentContainerStore: Sendable {
     return failures
   }
 
-  /// Retain the marker until all payload files are gone. Bootstrap can remove an empty parent.
-  private func deleteMarkedContainer(_ id: ContainerID) throws {
+  /// Keep the evidence for retry until all other files are gone.
+  private func deleteMarkedContainer(_ id: ContainerID, keeping last: String) throws {
     let directory = directory(for: id)
 
     for name in try FileManager.default.contentsOfDirectory(atPath: directory.path)
-    where name != Self.removalMarkerName {
+    where name != last {
       try FileManager.default.removeItem(at: directory.appending(path: name))
     }
 
@@ -191,32 +199,54 @@ struct PersistentContainerStore: Sendable {
   private func entry(for id: ContainerID) throws -> Entry {
     let directory = directory(for: id)
 
-    let type: FileAttributeType?
-    do {
-      type = try FileManager.default.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType
-    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-      return .missing
-    }
-
-    guard type == .typeDirectory else {
+    guard let info = try attributes(of: directory) else { return .missing }
+    guard info[.type] as? FileAttributeType == .typeDirectory else {
       return .foreign
     }
 
-    if try isRemovalMarkerPresent(for: id) {
-      return .markedContainer
-    } else {
+    // A previous version may have left valid metadata alongside either marker.
+    for name in Self.legacyMarkers {
+      if let attributes = try attributes(of: directory.appending(path: name)),
+        attributes[.type] as? FileAttributeType == .typeRegular, attributes[.size] as? Int == 0 {
+        return .markedContainer(keepUntilLast: name)
+      }
+    }
+
+    do {
+      let url = metadataURL(for: id)
+      guard let metadata = try attributes(of: url) else {
+        // Only a runtime-created layout identifies an unfinished creation.
+        // Leave unrelated directories and unexpected data for inspection.
+        if UUID(uuidString: id.rawValue)?.uuidString == id.rawValue,
+          try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["Data"],
+          try attributes(of: dataDirectory(for: id))?[.type] as? FileAttributeType == .typeDirectory {
+          return .markedContainer(keepUntilLast: "Data")
+        }
+        return .container
+      }
+      guard metadata[.type] as? FileAttributeType == .typeRegular else {
+        throw Error.invalidMetadataFile(id)
+      }
+      let header = try JSONDecoder().decode(ContainerMetadataHeader.self, from: Data(contentsOf: url))
+      if header.state == .pendingRemoval {
+        return .markedContainer(keepUntilLast: Self.metadataName)
+      }
       return .container
+    } catch {
+      return .unreadable(error)
     }
   }
 
-  /// Only an empty regular file counts, so application data that happens to use the reserved name authorizes nothing.
-  private func isRemovalMarkerPresent(for id: ContainerID) throws -> Bool {
+  private func attributes(of url: URL) throws -> [FileAttributeKey: Any]? {
     do {
-      let attributes = try FileManager.default.attributesOfItem(atPath: removalMarker(for: id).path)
-      return attributes[.type] as? FileAttributeType == .typeRegular && attributes[.size] as? Int == 0
-    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-      return false
+      return try FileManager.default.attributesOfItem(atPath: url.path)
+    } catch CocoaError.fileReadNoSuchFile {
+      return nil
     }
+  }
+
+  func dataDirectory(for id: ContainerID) -> URL {
+    directory(for: id).appending(path: "Data", directoryHint: .isDirectory)
   }
 
   func containerDirectory(for id: ContainerID) -> URL {
@@ -225,10 +255,6 @@ struct PersistentContainerStore: Sendable {
 
   private func directory(for id: ContainerID) -> URL {
     rootDirectory.appending(path: id.rawValue, directoryHint: .isDirectory)
-  }
-
-  private func removalMarker(for id: ContainerID) -> URL {
-    directory(for: id).appending(path: Self.removalMarkerName, directoryHint: .notDirectory)
   }
 
 }

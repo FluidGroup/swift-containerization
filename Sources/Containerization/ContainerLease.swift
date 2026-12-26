@@ -44,10 +44,10 @@ extension PersistentContainerStore {
   }
 
   func access(_ id: ContainerID, exclusive: Bool, current: FileHandle?) throws -> FileHandle {
-    try coordinated {
-      let lease = try acquire(id, exclusive: exclusive, current: current)
-      _ = try load(id)
-      return lease
-    }
+    let lease = try coordinated { try acquire(id, exclusive: exclusive, current: current) }
+    // Only a new opener needs to check publication. The creator may be upgrading
+    // its own lease while start() is still running, before container.json exists.
+    if current == nil { _ = try load(id) }
+    return lease
   }
 }

@@ -22,7 +22,7 @@ public protocol ContainerInstance: AnyObject, Sendable {
   /// A restored one stays available for another build.
   func start() async throws
 
-  /// Cleans up a started instance after the runtime marks it for removal.
+  /// Cleans up a started instance after retirement commits or a new container fails to save.
   /// Cancel the instance's tasks and wait for them here. The runtime doesn't track them.
   /// Perform any saves that must be able to stop retirement before calling `retire` or `replace`.
   ///
@@ -152,13 +152,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     public let unreadable: [ContainerID: any Swift.Error]
   }
 
-  private struct Metadata: Codable {
-    /// When the container was created.
-    let createdAt: Date
-    /// The configuration the container was created with.
-    let configuration: Configuration
-  }
-
   /// Retained containers in creation order.
   public private(set) var entries: [Entry] = []
 
@@ -264,20 +257,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   @ObservationIgnored private var leases: [ContainerID: FileHandle] = [:]
 
   private func loadEntries() async throws -> BootstrapReport {
-    for id in try store.list()
-    where !usedIDs.contains(id) && FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
-      do {
-        let lease = try store.access(id, exclusive: true, current: nil)
-        defer { try? lease.close() }
-        if FileManager.default.fileExists(atPath: preparingMarker(for: id).path) {
-          try store.markAsRemoval(id)
-        }
-      } catch ContainerRuntimeError.inUse, POSIXError.ENOENT,
-        PersistentContainerStore.Error.markedAsRemoval, PersistentContainerStore.Error.notFound {
-        continue
-      }
-    }
-
     let removalFailures = try await store.removeMarkedContainers(except: usedIDs) { [beforeRemoving] id in
       let name = self.resourceName(for: id)
       try await beforeRemoving?(id, name)
@@ -305,16 +284,15 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       do {
         let lease = try store.access(id, exclusive: false, current: nil)
         defer { try? lease.close() }
-        guard !FileManager.default.fileExists(atPath: preparingMarker(for: id).path) else { continue }
         if let entry = existing[id] {
           loaded.append(entry)
           continue
         }
-        let data = try Data(contentsOf: metadataURL(for: id))
-        let metadata = try JSONDecoder().decode(Metadata.self, from: data)
+        let data = try Data(contentsOf: store.metadataURL(for: id))
+        let metadata = try JSONDecoder().decode(ContainerMetadata<Configuration>.self, from: data)
         loaded.append(.init(id: id, configuration: metadata.configuration, createdAt: metadata.createdAt))
       } catch ContainerRuntimeError.inUse {
-        // A peer may still abort retirement before writing its marker.
+        // A peer may still cancel retirement before the state changes.
         if let entry = existing[id] { loaded.append(entry) }
       } catch POSIXError.ENOENT, PersistentContainerStore.Error.markedAsRemoval,
         PersistentContainerStore.Error.notFound {
@@ -324,7 +302,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
         if removeEmptyDirectories, (error as? CocoaError)?.code == .fileReadNoSuchFile,
           UUID(uuidString: id.rawValue)?.uuidString == id.rawValue,
           let lease = try? store.access(id, exclusive: true, current: nil),
-          withExtendedLifetime(lease, { rmdir(containerDirectory(for: id).path) == 0 }) {
+          withExtendedLifetime(lease, { rmdir(store.containerDirectory(for: id).path) == 0 }) {
           continue
         }
         if let entry = existing[id] { loaded.append(entry) }
@@ -341,13 +319,13 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   }
 
   /// Creates a container, builds its instance, and returns its running entry.
-  /// If building fails, the container is marked for removal.
+  /// Commits the configuration only after start succeeds. If the write fails, the runtime
+  /// shuts down the instance before throwing. Bootstrap discards unfinished creations.
   public func create(_ configuration: Configuration) async throws -> Entry {
     try FileManager.default.createDirectory(at: store.rootDirectory, withIntermediateDirectories: true)
     let location = try store.coordinated {
       let location = try store.create()
       let lease = try store.acquire(location.id, exclusive: false, current: nil)
-      try Data().write(to: preparingMarker(for: location.id))
       leases[location.id] = lease
       return location
     }
@@ -356,15 +334,11 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
 
     do {
       try FileManager.default.createDirectory(
-        at: dataDirectory(for: location.id),
+        at: store.dataDirectory(for: location.id),
         withIntermediateDirectories: false,
         attributes: [.posixPermissions: 0o700]
       )
-      try JSONEncoder()
-        .encode(Metadata(createdAt: createdAt, configuration: configuration))
-        .write(to: metadataURL(for: location.id), options: .atomic)
     } catch {
-      try? store.markAsRemoval(location.id)
       leases[location.id] = nil
       throw error
     }
@@ -422,7 +396,9 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     }
     let previous = entry.phase
     entry.phase = .retiring
-    entry.context?.beginClosing()
+    if entry.context?.phase != .closing {
+      entry.context?.beginClosing()
+    }
 
     let task = Task {
       try await performRetirement(of: entry, previous: previous, build: build)
@@ -532,34 +508,35 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
         id: entry.id,
         origin: origin,
         configuration: entry.configuration,
-        directory: dataDirectory(for: entry.id),
+        directory: store.dataDirectory(for: entry.id),
         resourceName: resourceName(for: entry.id)
       )
       entry.context = context
       entry.phase = .starting
       task = Task {
+        var started: Instance?
         do {
           let instance = try makeInstance(context)
           try await instance.start()
 
           if origin == .created {
-            // Bootstrap discards directories with a preparing marker. Clear it here so
-            // a cancelled retirement before marking leaves the new container restorable.
-            try FileManager.default.removeItem(at: preparingMarker(for: entry.id))
+            started = instance
+            try persist(entry, state: .active)
           }
           return instance
         } catch {
-          // The failed build owns cleanup. A retirement already in progress closed
-          // the context, and a later one will wait for this build to finish.
-          entry.context = nil
-          if case .starting = entry.phase {
+          // A concurrent retirement waits for this build and may already have closed the context.
+          if context.phase == .active {
             context.beginClosing()
           }
+          if let started {
+            // start() returned successfully, so the app may have tasks to stop.
+            try await shutdown(started, for: entry)
+          }
+          entry.context = nil
           context.finishClosing()
-
           if origin == .created {
             entries.removeAll { $0 === entry }
-            try? store.markAsRemoval(entry.id)
           }
           throw error
         }
@@ -573,8 +550,10 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     } catch {
       if isCurrentBuild(task, of: entry) {
         entry.work = nil
-        leases[entry.id] = nil
-        entry.phase = .failed(error)
+        if entry.pendingShutdown == nil {
+          leases[entry.id] = nil
+          entry.phase = .failed(error)
+        }
       }
       throw error
     }
@@ -607,24 +586,27 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
       entry.work = nil
     }
 
-    if entry.pendingShutdown == nil {
-      try await commitRetirement(of: entry, previous: previous, build: build)
-    }
+    try await commitRetirement(of: entry, previous: previous, build: build)
 
     if let instance = entry.pendingShutdown {
-      do {
-        try await instance.shutdown()
-      } catch {
-        entry.context?.failShutdown()
-        entry.phase = .shutdownFailed(error)
-        throw error
-      }
-      entry.pendingShutdown = nil
+      try await shutdown(instance, for: entry)
     }
 
     leases[entry.id] = nil
     entry.context?.finishClosing()
     entries.removeAll { $0 === entry }
+  }
+
+  private func shutdown(_ instance: Instance, for entry: Entry) async throws {
+    do {
+      try await instance.shutdown()
+      entry.pendingShutdown = nil
+    } catch {
+      entry.pendingShutdown = instance
+      entry.context?.failShutdown()
+      entry.phase = .shutdownFailed(error)
+      throw error
+    }
   }
 
   /// Only this step can reopen the context. If retirement took over a build, restore
@@ -634,19 +616,27 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     previous: Entry.Phase,
     build: Task<Instance, any Swift.Error>?
   ) async throws {
+    // Only a retry can skip the build. An in-flight creation may itself fail
+    // shutdown while this retirement is waiting to run.
+    if case .shutdownFailed = previous { return }
     var resumePhase = previous
     if let build {
       switch await build.result {
       case .success(let instance):
         resumePhase = .running(instance)
       case .failure(let error):
+        if case .shutdownFailed(let shutdownError) = entry.phase {
+          throw shutdownError
+        }
+        // A failed creation never committed metadata. Its build already handled cleanup.
+        guard self.entry(for: entry.id) != nil else { return }
         resumePhase = .failed(error)
       }
     }
 
     do {
       try Task.checkCancellation()
-      try store.markAsRemoval(entry.id)
+      try persist(entry, state: .pendingRemoval)
     } catch {
       if case .running = resumePhase {
         leases[entry.id] = try store.coordinated {
@@ -665,20 +655,11 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     }
   }
 
-  private func containerDirectory(for id: ContainerID) -> URL {
-    store.containerDirectory(for: id)
-  }
-
-  private func dataDirectory(for id: ContainerID) -> URL {
-    containerDirectory(for: id).appending(path: "Data", directoryHint: .isDirectory)
-  }
-
-  private func metadataURL(for id: ContainerID) -> URL {
-    containerDirectory(for: id).appending(path: "container.json", directoryHint: .notDirectory)
-  }
-
-  private func preparingMarker(for id: ContainerID) -> URL {
-    containerDirectory(for: id).appending(path: "preparing", directoryHint: .notDirectory)
+  private func persist(_ entry: Entry, state: ContainerState) throws {
+    try store.writeMetadata(
+      .init(createdAt: entry.createdAt, configuration: entry.configuration, state: state),
+      for: entry.id
+    )
   }
 
 }
