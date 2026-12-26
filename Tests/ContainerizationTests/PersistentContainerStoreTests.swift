@@ -191,14 +191,14 @@ struct PersistentContainerStoreTests {
     #expect(try Data(contentsOf: state) == Data([1]))
   }
 
-  @Test
-  func applicationDataAtTheMarkerNameDoesNotAuthorizeRemoval() async throws {
+  @Test(arguments: ["preparing", ".removal-marker"])
+  func applicationDataAtTheMarkerNameDoesNotAuthorizeRemoval(marker: String) async throws {
     defer { removeRoot() }
     let file = try store.create()
     let directory = try store.create()
-    try Data([1]).write(to: file.directory.appending(path: ".removal-marker"))
+    try Data([1]).write(to: file.directory.appending(path: marker))
     try FileManager.default.createDirectory(
-      at: directory.directory.appending(path: ".removal-marker"),
+      at: directory.directory.appending(path: marker),
       withIntermediateDirectories: false
     )
 
@@ -207,6 +207,21 @@ struct PersistentContainerStoreTests {
     #expect(failures.isEmpty)
     #expect(try Set(store.list()) == [file.id, directory.id])
     #expect(try store.load(file.id) == file)
+  }
+
+  @Test
+  func linkedMetadataCannotAuthorizeRemoval() async throws {
+    defer { removeRoot() }
+    let location = try store.create()
+    let target = root.appending(path: "target")
+    try Data(#"{"state":"pendingRemoval"}"#.utf8).write(to: target)
+    try FileManager.default.createSymbolicLink(at: store.metadataURL(for: location.id), withDestinationURL: target)
+
+    try await store.removeMarkedContainers { _ in Issue.record("Followed a metadata symlink") }
+    #expect(throws: PersistentContainerStore.Error.invalidMetadataFile(location.id)) {
+      try store.load(location.id)
+    }
+    #expect(FileManager.default.fileExists(atPath: location.directory.path))
   }
 
   @Test
@@ -359,4 +374,10 @@ private final class HookRecorder: @unchecked Sendable {
     lock.withLock { recorded.append(id) }
   }
 
+}
+
+private extension PersistentContainerStore {
+  func markAsRemoval(_ id: ContainerID) throws {
+    try writeMetadata(.init(createdAt: Date(), configuration: "test", state: .pendingRemoval), for: id)
+  }
 }

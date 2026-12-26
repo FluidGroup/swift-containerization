@@ -103,6 +103,80 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func creationAndRetirementCommitOnlyInMetadata() async throws {
+    let runtime = makeRuntime()
+    let configuration = Session.Configuration(environment: "production")
+    Session.onStart = { session in
+      let directory = session.context.directory.deletingLastPathComponent()
+      let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+      #expect(names == ["Data"])
+    }
+    let entry = try await runtime.create(configuration)
+    let directory = root.appending(path: entry.id.rawValue)
+    let url = directory.appending(path: "container.json")
+    func checkRecord(_ state: String) throws {
+      #expect(try Set(FileManager.default.contentsOfDirectory(atPath: directory.path)) == ["Data", "container.json"])
+      let data = try Data(contentsOf: url)
+      let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+      #expect(json["state"] as? String == state)
+      let metadata = try JSONDecoder().decode(ContainerMetadata<Session.Configuration>.self, from: data)
+      #expect(metadata.configuration == configuration)
+      #expect(metadata.createdAt == entry.createdAt)
+    }
+
+    try checkRecord("active")
+    Session.onShutdown = { _ in try checkRecord("pendingRemoval") }
+    try await runtime.retire(entry.id)
+    try checkRecord("pendingRemoval")
+  }
+
+  @Test
+  func restoresLegacyMetadataAndCommitsRetirementInTheNewFormat() async throws {
+    let store = PersistentContainerStore(rootDirectory: root)
+    let location = try store.create()
+    try FileManager.default.createDirectory(at: store.dataDirectory(for: location.id), withIntermediateDirectories: false)
+    let url = location.directory.appending(path: "container.json")
+    let legacy = #"{"createdAt":123,"configuration":{"environment":"staging","failsToBuild":false}}"#
+    try Data(legacy.utf8).write(to: url)
+
+    let runtime = makeRuntime()
+    try await runtime.bootstrap()
+    let entry = try #require(runtime.entry(for: location.id))
+    #expect(entry.configuration == .init(environment: "staging"))
+    #expect(entry.createdAt == Date(timeIntervalSinceReferenceDate: 123))
+    try await runtime.retire(location.id)
+    let metadata = try JSONDecoder().decode(ContainerMetadata<Session.Configuration>.self, from: Data(contentsOf: url))
+    #expect(metadata.state == .pendingRemoval)
+    #expect(metadata.createdAt == entry.createdAt)
+    #expect(metadata.configuration == entry.configuration)
+    try await makeRuntime().bootstrap()
+    #expect(!FileManager.default.fileExists(atPath: location.directory.path))
+  }
+
+  @Test(arguments: [
+    "{",
+    #"{"state":"future","createdAt":0,"configuration":{"environment":"staging","failsToBuild":false}}"#,
+    #"{"state":null,"createdAt":0,"configuration":{"environment":"staging","failsToBuild":false}}"#,
+  ])
+  func unreadableMetadataDoesNotAuthorizeCleanup(json: String) async throws {
+    let session = try await create(.init(environment: "production"), in: makeRuntime())
+    defer { session.context.defaults.removePersistentDomain(forName: session.context.resourceName) }
+    let directory = session.context.directory.deletingLastPathComponent()
+    let url = directory.appending(path: "container.json")
+    let data = Data(json.utf8)
+    try data.write(to: url)
+    let runtime = makeRuntime { _, _ in Issue.record("Unreadable metadata triggered cleanup") }
+
+    #expect(try await runtime.refresh().unreadable[session.context.id] is DecodingError)
+    let report = try await runtime.bootstrap()
+    #expect(report.unreadable[session.context.id] is DecodingError)
+    #expect(report.removalFailures.isEmpty)
+    #expect(runtime.entries.isEmpty)
+    #expect(try Data(contentsOf: url) == data)
+    #expect(session.context.defaults.bool(forKey: "built"))
+  }
+
+  @Test
   func restoresAContainerAfterRelaunch() async throws {
     let session = try await create(.init(environment: "production"), in: makeRuntime())
     #expect(session.context.origin == .created)
@@ -196,7 +270,9 @@ final class ContainerRuntimeTests {
     }
     let retired = try await create(.init(environment: "production"), in: runtime).context
     try await runtime.retire(retired.id)
-    try Data([0]).write(to: retired.directory.deletingLastPathComponent().appending(path: "container.json"))
+    // Cleanup depends on the state, even if the configuration is no longer decodable.
+    let metadata = retired.directory.deletingLastPathComponent().appending(path: "container.json")
+    try Data(#"{"state":"pendingRemoval","configuration":42}"#.utf8).write(to: metadata)
 
     let cleanup = RemovalProbe()
     let relaunched = makeRuntime { [name = retired.resourceName] id, resourceName in
@@ -325,6 +401,66 @@ final class ContainerRuntimeTests {
     #expect(runtime.entries.map(\.id) == [first.context.id, second.context.id])
   }
 
+  @Test(arguments: [false, true], [false, true])
+  func failedCreationWriteShutsDownTheStartedInstance(failShutdown: Bool, retireDuringCleanup: Bool) async throws {
+    let runtime = makeRuntime()
+    var instance: Session?
+    var retirement: Task<Void, any Error>?
+    Session.onStart = { session in
+      instance = session
+      let directory = session.context.directory.deletingLastPathComponent()
+      try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+    }
+    defer {
+      if let directory = instance?.context.directory.deletingLastPathComponent() {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+      }
+    }
+    Session.onShutdown = { session in
+      #expect(session === instance)
+      #expect(session.context.phase == .closing)
+      if retireDuringCleanup {
+        let id = session.context.id
+        let entry = try #require(runtime.entry(for: id))
+        retirement = Task { try await runtime.retire(id) }
+        while !self.isRetiring(entry.phase) { await Task.yield() }
+      }
+      if failShutdown { throw Session.ShutdownFailure() }
+    }
+
+    await #expect {
+      try await runtime.create(.init(environment: "production"))
+    } throws: { error in
+      failShutdown ? error is Session.ShutdownFailure : error is CocoaError
+    }
+    if let retirement {
+      if failShutdown {
+        await #expect(throws: Session.ShutdownFailure.self) { try await retirement.value }
+      } else {
+        try await retirement.value
+      }
+    }
+    let context = try #require(instance?.context)
+    let directory = context.directory.deletingLastPathComponent()
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+    #expect(Session.events == ["init", "start", "shutdown"])
+    #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "container.json").path))
+
+    if failShutdown {
+      #expect(context.phase == .shutdownFailed)
+      try await makeRuntime().bootstrap()
+      #expect(FileManager.default.fileExists(atPath: context.directory.path))
+      Session.onShutdown = nil
+      try await runtime.retire(context.id)
+      #expect(Session.shutdowns == 2)
+    }
+    #expect(context.phase == .closed)
+    #expect(runtime.entries.isEmpty)
+    try await makeRuntime().bootstrap()
+    #expect(!FileManager.default.fileExists(atPath: directory.path))
+    #expect(context.defaults.object(forKey: "built") == nil)
+  }
+
   @Test
   func aFailedCreationSkipsShutdownAndTheNextLaunchErasesTheContainer() async throws {
     let runtime = makeRuntime()
@@ -395,11 +531,35 @@ final class ContainerRuntimeTests {
     #expect(failed.ifActive { true } == nil)
   }
 
-  @Test(arguments: [false, true])
-  func bootstrapDiscardsAnUnfinishedCreation(metadataWritten: Bool) async throws {
+  @Test
+  func bootstrapRetriesInterruptedCreationCleanupWithoutMetadata() async throws {
+    let store = PersistentContainerStore(rootDirectory: root)
+    let location = try store.create()
+    let data = store.dataDirectory(for: location.id)
+    try FileManager.default.createDirectory(at: data, withIntermediateDirectories: false)
+    try Data([1]).write(to: data.appending(path: "unfinished"))
+    let cleanup = RemovalProbe()
+    let runtime = makeRuntime { id, _ in
+      await cleanup.record(id)
+      if await cleanup.ids.count == 1 { throw CancellationError() }
+    }
+
+    #expect(try await runtime.refresh().unreadable.isEmpty)
+    #expect(runtime.entries.isEmpty)
+    #expect(await cleanup.ids.isEmpty)
+    let first = try await runtime.bootstrap()
+    #expect(first.removalFailures[location.id] is CancellationError)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: location.directory.path) == ["Data"])
+    #expect(try await runtime.bootstrap().removalFailures.isEmpty)
+    #expect(await cleanup.ids == [location.id, location.id])
+    #expect(!FileManager.default.fileExists(atPath: location.directory.path))
+  }
+
+  @Test(arguments: ["preparing", ".removal-marker"], [false, true])
+  func legacyMarkersTakePrecedenceOverMetadata(marker: String, metadataWritten: Bool) async throws {
     let session = try await create(.init(environment: "production"), in: makeRuntime())
     let container = session.context.directory.deletingLastPathComponent()
-    try Data().write(to: container.appending(path: "preparing"))
+    try Data().write(to: container.appending(path: marker))
     if !metadataWritten {
       try FileManager.default.removeItem(at: container.appending(path: "container.json"))
     }
@@ -408,6 +568,9 @@ final class ContainerRuntimeTests {
     let relaunched = makeRuntime { id, _ in
       await cleanup.record(id)
     }
+    try await relaunched.refresh()
+    #expect(relaunched.entries.isEmpty)
+    #expect(await cleanup.ids.isEmpty)
     try await relaunched.bootstrap()
 
     #expect(await cleanup.ids == [session.context.id])
@@ -416,17 +579,17 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func bootstrapRemovesAnEmptyDirectoryLeftAfterTheLastMarkerWasDeleted() async throws {
+  func bootstrapRemovesAnEmptyDirectoryLeftAfterMetadataWasDeleted() async throws {
     let runtime = makeRuntime()
     let context = try await create(.init(environment: "production"), in: runtime).context
     let directory = context.directory.deletingLastPathComponent()
     try await runtime.retire(context.id)
     try await makeRuntime().bootstrap()
 
-    // Reproduce an interruption between unlinking the last marker and removing its parent.
+    // Reproduce an interruption between unlinking the metadata and removing its parent.
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     let relaunched = makeRuntime { _, _ in
-      Issue.record("Cleanup already ran before the marker disappeared.")
+      Issue.record("Cleanup already ran before the metadata disappeared.")
     }
     let refresh = try await relaunched.refresh()
     #expect(refresh.unreadable[context.id] != nil)
@@ -628,24 +791,27 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func failedMarkerWriteReopensTheSameContext() async throws {
+  func failedRetirementWriteReopensTheSameContext() async throws {
     let runtime = makeRuntime()
     let session = try await create(.init(environment: "production"), in: runtime)
     let context = session.context
-    let marker = context.directory.deletingLastPathComponent().appending(path: ".removal-marker")
-    try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+    let directory = context.directory.deletingLastPathComponent()
+    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
 
     await #expect(throws: CocoaError.self) {
       try await runtime.retire(context.id)
     }
 
     #expect(Session.shutdowns == 0)
-    #expect(try PersistentContainerStore(rootDirectory: root).list() == [context.id])
+    let peer = makeRuntime()
+    try await peer.bootstrap()
+    #expect(peer.entry(for: context.id)?.configuration == context.configuration)
     #expect(context.phase == .active)
     #expect(runtime.entry(for: context.id)?.instance === session)
     #expect(context.ifActive { true } == true)
 
-    try FileManager.default.removeItem(at: marker)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
     try await runtime.retire(context.id)
     #expect(runtime.entries.isEmpty)
     #expect(Session.shutdowns == 1)
@@ -1081,6 +1247,9 @@ final class ContainerRuntimeTests {
       let failed = try await makeRuntime().bootstrap()
 
       #expect(failed.removalFailures[context.id] != nil)
+      let url = directory.deletingLastPathComponent().appending(path: "container.json")
+      let metadata = try JSONDecoder().decode(ContainerMetadataHeader.self, from: Data(contentsOf: url))
+      #expect(metadata.state == .pendingRemoval)
       #expect(context.defaults.object(forKey: "built") == nil)
       #expect(FileManager.default.fileExists(atPath: directory.path))
     }

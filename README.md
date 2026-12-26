@@ -37,7 +37,7 @@ final class SessionUIContext: ContainerInstance {
     try await services.saveChanges()
   }
 
-  /// Retirement has already been committed. This may run more than once.
+  /// Runs after retirement commits or if a new container could not be saved.
   func shutdown() async throws {
     try await services.eraseCredentialsIfPresent()
   }
@@ -158,6 +158,20 @@ final class SessionUIContext: ContainerInstance {
 }
 ```
 
+## Persistent state
+
+Each container has its own directory. Keep app files inside `context.directory` (`Data/`). The runtime owns the parent directory and commits changes to `container.json` with an atomic write.
+
+| On disk | What happens at launch |
+| --- | --- |
+| A UUID directory containing only `Data/` | The runtime treats it as an unfinished creation and cleans it up once it can acquire exclusive access. |
+| `container.json` with `state: "active"` | Restore the configuration and creation date. Build the instance on demand. |
+| `container.json` with `state: "pendingRemoval"` | Run cleanup and delete storage without starting the instance. |
+
+Creation writes `active` only after `start()` returns. If saving fails, the runtime calls `shutdown()` before throwing the save error. If shutdown also fails, the caller receives the shutdown error and the entry stays in `.shutdownFailed` for retry.
+
+Keep `container.json` intact. Removing it from a normal container makes that container indistinguishable from an unfinished creation. A malformed record, an unknown state or an unreadable active configuration stays on disk and appears in `unreadable`.
+
 ## Sharing a root across processes
 
 Runtimes with the same root, namespace and configuration format can open the same container concurrently. Each runtime holds a shared directory lock while starting and running its instance. Keep the runtime alive while using its instances. The app coordinates concurrent writes to its own files and settings.
@@ -170,7 +184,7 @@ Call `try await runtime.refresh()` when presenting the container list. It discov
 
 ## Retirement and retry
 
-Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside any task that `shutdown()` waits for. The runtime closes the context, then writes the removal marker. Only then does it call `shutdown()` on a running instance, which can [wait for the app’s async work](#waiting-for-async-work-in-shutdown).
+Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside any task that `shutdown()` waits for. The runtime closes the context, then atomically changes the state to `pendingRemoval` in `container.json`. Only then does it call `shutdown()` on a running instance, which can [wait for the app’s async work](#waiting-for-async-work-in-shutdown).
 
 Use `try await runtime.replace(id)` to keep the original configuration. Pass `try await runtime.replace(id, configuration: next)` when the successor needs different settings or a fresh application-defined identity. Both forms finish retirement first. If starting the successor fails, the original stays retired and the caller can retry creation with `create`.
 
@@ -182,19 +196,19 @@ Cancelling the initiating caller follows the retirement rules below. Cancelling 
 
 | Outcome | `ContainerContext.phase` | What the app can do |
 | --- | --- | --- |
-| Cancelled before marking, or the marker write failed | `.active` for a running instance | Continue using the same instance. |
+| Cancelled before commit, or the metadata write failed | `.active` for a running instance | Continue using the same instance. |
 | `shutdown()` threw, including `CancellationError` | `.shutdownFailed` | Retry `retire(_:)` or `replace(_:)`. Only `shutdown()` runs again on the same instance. |
 | `shutdown()` returned successfully | `.closed` | The entry is gone. A successful `replace(_:)` returns a fresh entry. |
 
-The context is `.closing` during each attempt. Concurrent calls to `retire(_:)` share one attempt. Cancelling the initiating task cancels that attempt, but once marked the container can never reopen.
+The context is `.closing` during each attempt. Concurrent calls to `retire(_:)` share one attempt. Cancelling the initiating task cancels that attempt, but once the write succeeds the container can never reopen.
 
-After a shutdown failure, `entry.phase` is `.shutdownFailed(error)`. The runtime keeps the entry for retry, `entry.instance` is `nil`, and `instance(for:)` throws `ContainerRuntimeError.shutdownFailed`. `ifActive` returns `nil` without running its closure. The next launch skips restoration and processes the removal marker without rebuilding the instance.
+After a shutdown failure, `entry.phase` is `.shutdownFailed(error)`. The runtime keeps the entry for retry, `entry.instance` is `nil`, and `instance(for:)` throws `ContainerRuntimeError.shutdownFailed`. `ifActive` returns `nil` without running its closure. The next launch skips restoration and cleans up the retired container without rebuilding the instance.
 
 A failed `start()` closes its context without calling `shutdown()`. Cancel and await any tasks it started, and unwind other partial setup, before throwing. The runtime discards a new container. A restored entry stays available for another build with a fresh context.
 
 ## Cleaning up app-owned storage
 
-Erase credentials in `shutdown()` and pass the same idempotent cleanup to the runtime initializer as `beforeRemoving`. This covers an interruption between marking and shutdown. The closure receives the ID and its `resourceName` before the runtime clears the UserDefaults suite and deletes the directory. Apps with no external storage can omit the handler.
+Erase credentials in `shutdown()` and pass the same idempotent cleanup to the runtime initializer as `beforeRemoving`. This covers an interruption between committing retirement and shutdown. The closure receives the ID and its `resourceName` before the runtime clears the UserDefaults suite and deletes the directory. Apps with no external storage can omit the handler.
 
 The app can own one runtime and await `bootstrap()` before presenting its content. In the demo, each window asks the same app context to bootstrap. Overlapping calls on that runtime share a single attempt and receive the same report or thrown error. A later call retries marked removals with the same handler and skips entries already loaded.
 
@@ -208,13 +222,17 @@ Make cleanup safe to repeat. An unfinished creation may never have saved credent
 
 The runtime clears the keys and values with [`removePersistentDomain(forName:)`](https://developer.apple.com/documentation/foundation/userdefaults/removepersistentdomain%28forname%3A%29). The OS manages the [UserDefaults files](https://developer.apple.com/documentation/foundation/userdefaults) and may keep an empty preferences file.
 
-If deletion stops midway, the removal marker stays in place until the other files are gone. If the app exits after deleting the marker, `bootstrap()` removes the empty UUID directory on the next launch. An unmarked directory with data and missing metadata stays on disk and appears in `BootstrapReport.unreadable`.
+During deletion, the runtime keeps the pending record until all other files are gone. If the app exits after deleting the record, `bootstrap()` removes the empty UUID directory on the next launch without repeating app cleanup.
 
 ## Upgrading from 0.5.0
 
+Existing records without a `state` field are active. An empty legacy `preparing` or `.removal-marker` file takes precedence and schedules cleanup even if the record is unreadable. New writes use only `container.json`.
+
+Upgrade all processes sharing a root together. Older versions ignore `state` and can reopen a container pending removal. Avoid downgrading while pending removals exist.
+
 `ContainerContext.task(key:mode:_:)` is gone, along with the dependency on swift-concurrency-task-manager. Manage tasks in the app instead, as described in [Waiting for async work in shutdown](#waiting-for-async-work-in-shutdown).
 
-- Cancel the work and wait for it in `shutdown()`. The runtime used to do this before writing the removal marker. `shutdown()` runs after the marker, so finish anything that can veto retirement before calling `retire(_:)` or `replace(_:)`.
+- Cancel the work and wait for it in `shutdown()`. The runtime used to do this before committing retirement. `shutdown()` runs after the commit, so finish anything that can veto retirement before calling `retire(_:)` or `replace(_:)`.
 - Do the same before throwing from `start()`, because a failed start skips `shutdown()`.
 - Check `containerContext.phase == .active` before starting work. `task` used to return `nil` for an inactive context.
 - Finish the app’s tasks before reopening or tearing down `TemporaryContainerStorage`. It no longer waits for them.
