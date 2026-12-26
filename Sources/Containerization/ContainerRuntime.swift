@@ -544,7 +544,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
           if origin == .created {
             // Bootstrap discards directories with a preparing marker. Clear it here so
             // a cancelled retirement before marking leaves the new container restorable.
-            try FileManager.default.removeItem(at: preparingMarker(for: entry.id))
+            try removePreparingMarker(for: entry.id)
           }
           return instance
         } catch {
@@ -678,6 +678,33 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
 
   private func metadataURL(for id: ContainerID) -> URL {
     containerDirectory(for: id).appending(path: "container.json", directoryHint: .notDirectory)
+  }
+
+  /// Bootstrap discards unfinished creations. Never publish one with the marker still in place.
+  func removePreparingMarker(
+    for id: ContainerID,
+    remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
+  ) throws {
+    let marker = preparingMarker(for: id)
+    let maxAttempts = 3
+    for attempt in 1...maxAttempts {
+      do {
+        try remove(marker)
+        return
+      } catch {
+        // A missing parent directory can also produce a "no such file" error.
+        if (error as? CocoaError)?.code == .fileNoSuchFile || (error as? POSIXError)?.code == .ENOENT {
+          if FileManager.default.fileExists(atPath: metadataURL(for: id).path) {
+            return
+          }
+        }
+        if attempt == maxAttempts {
+          let failure = error as NSError
+          NSLog("Failed to remove preparing marker after %d attempts (%@ %ld)", maxAttempts, failure.domain, failure.code)
+          throw error
+        }
+      }
+    }
   }
 
   private func preparingMarker(for id: ContainerID) -> URL {
