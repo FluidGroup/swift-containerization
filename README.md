@@ -2,11 +2,11 @@
 
 Run several copies of an app's body side by side, each with its own configuration and storage. Logging out replaces the whole container, so the next login gets a fresh directory and UserDefaults suite.
 
-`ContainerRuntime` builds an app-defined instance for each container, shares it across scenes, and owns its work. Use `containerContext.directory` for files and `containerContext.defaults` for settings. The suite name is `containerContext.resourceName`, formatted as `<namespace>+<container ID>`.
+`ContainerRuntime` builds an app-defined instance for each container and shares it across scenes. Use `containerContext.directory` for files and `containerContext.defaults` for settings. The suite name is `containerContext.resourceName`, formatted as `<namespace>+<container ID>`.
 
-Retirement stops the work and removes the entry once shutdown succeeds. At the next launch, `bootstrap()` clears the settings and removes the directory for each container marked for removal. Your app handles storage outside the directory and defaults suite, including Keychain items.
+Retirement shuts the instance down and removes the entry once shutdown succeeds. At the next launch, `bootstrap()` clears the settings and removes the directory for each container marked for removal. Your app handles storage outside the directory and defaults suite, including Keychain items.
 
-Work started with `containerContext.task` runs on [swift-concurrency-task-manager](https://github.com/VergeGroup/swift-concurrency-task-manager). Pass `key` and `mode` to control overlapping work, such as `task(key: "refresh", mode: .discardIfBusy)`. Retirement cancels all of it and waits for it to finish.
+The app owns its tasks and picks how to manage them. Cancel them and wait for them in `shutdown()`, and use `containerContext.ifActive` where a late result would commit to shared state. The package has no dependencies.
 
 ## Usage
 
@@ -39,28 +39,37 @@ final class SessionUIContext: ContainerInstance {
 
   /// Retirement has already been committed. This may run more than once.
   func shutdown() async throws {
+    await services.cancelRefresh()
     try await services.eraseCredentialsIfPresent()
   }
 
 }
 
-/// Built from the container's context, so its storage and work end with the container.
+/// Built from the container's context, so its storage ends with the container.
 @MainActor
 final class SessionServices {
 
   private let containerContext: ContainerContext<SessionUIContext.Configuration>
+  private var refreshTask: Task<Void, any Error>?
 
   init(containerContext: ContainerContext<SessionUIContext.Configuration>) {
     self.containerContext = containerContext
   }
 
   func refresh() {
-    containerContext.task(key: "refresh", mode: .discardIfBusy) { [self] in
+    guard containerContext.phase == .active, refreshTask == nil else { return }
+    refreshTask = Task {
+      defer { refreshTask = nil }
       let profile = try await fetchProfile()
       containerContext.ifActive {
         // Store the profile only if the session is still alive.
       }
     }
+  }
+
+  func cancelRefresh() async {
+    refreshTask?.cancel()
+    _ = await refreshTask?.result
   }
 
 }
@@ -91,7 +100,7 @@ Use `context.origin` in the factory to decide when to initialize app-owned stora
 
 Runtimes with the same root, namespace and configuration format can open the same container concurrently. Each runtime holds a shared directory lock while starting and running its instance. Keep the runtime alive while using its instances. The app coordinates concurrent writes to its own files and settings.
 
-Retirement and replacement require exclusive access. If another runtime is using the container, the call throws `ContainerRuntimeError.inUse(id)` before closing admission or cancelling work. Retry after the other runtime exits. A failed shutdown keeps exclusive access until retry succeeds or the runtime is released.
+Retirement and replacement require exclusive access. If another runtime is using the container, the call throws `ContainerRuntimeError.inUse(id)` before closing the context. Retry after the other runtime exits. A failed shutdown keeps exclusive access until retry succeeds or the runtime is released.
 
 Bootstrap skips active creations and containers undergoing retirement or cleanup. Cleanup holds exclusive access through the app callback and file deletion. All processes sharing the root must participate in this locking protocol.
 
@@ -99,7 +108,7 @@ Call `try await runtime.refresh()` when presenting the container list. It discov
 
 ## Retirement and retry
 
-Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside the container’s own tasks. The runtime closes admission, cancels those tasks, waits for them to finish, then writes the removal marker. Only then does it call `shutdown()` on a running instance.
+Finish any work that can veto logout, such as saving edits, before calling `retire(_:)` or `replace(_:)`. Call them from outside any task that `shutdown()` waits for. The runtime closes the context, then writes the removal marker. Only then does it call `shutdown()` on a running instance, which cancels the app’s tasks and waits for them. The runtime doesn’t track them.
 
 Use `try await runtime.replace(id)` to keep the original configuration. Pass `try await runtime.replace(id, configuration: next)` when the successor needs different settings or a fresh application-defined identity. Both forms finish retirement first. If starting the successor fails, the original stays retired and the caller can retry creation with `create`.
 
@@ -111,15 +120,15 @@ Cancelling the initiating caller follows the retirement rules below. Cancelling 
 
 | Outcome | `ContainerContext.phase` | What the app can do |
 | --- | --- | --- |
-| Cancelled before marking, or the marker write failed | `.active` for a running instance | Continue using the same instance and restart any cancelled work it needs. |
+| Cancelled before marking, or the marker write failed | `.active` for a running instance | Continue using the same instance. |
 | `shutdown()` threw, including `CancellationError` | `.shutdownFailed` | Retry `retire(_:)` or `replace(_:)`. Only `shutdown()` runs again on the same instance. |
 | `shutdown()` returned successfully | `.closed` | The entry is gone. A successful `replace(_:)` returns a fresh entry. |
 
 The context is `.closing` during each attempt. Concurrent calls to `retire(_:)` share one attempt. Cancelling the initiating task cancels that attempt, but once marked the container can never reopen.
 
-After a shutdown failure, `entry.phase` is `.shutdownFailed(error)`. The runtime keeps the entry for retry, `entry.instance` is `nil`, and `instance(for:)` throws `ContainerRuntimeError.shutdownFailed`. The context rejects `task` and `ifActive`. The next launch skips restoration and processes the removal marker without rebuilding the instance.
+After a shutdown failure, `entry.phase` is `.shutdownFailed(error)`. The runtime keeps the entry for retry, `entry.instance` is `nil`, and `instance(for:)` throws `ContainerRuntimeError.shutdownFailed`. `ifActive` returns `nil` without running its closure. The next launch skips restoration and processes the removal marker without rebuilding the instance.
 
-A failed `start()` closes its context and drains its tasks without calling `shutdown()`. Unwind any other partial setup before throwing. The runtime discards a new container. A restored entry stays available for another build with a fresh context.
+A failed `start()` closes its context without calling `shutdown()`. Cancel and await any tasks it started, and unwind other partial setup, before throwing. The runtime discards a new container. A restored entry stays available for another build with a fresh context.
 
 ## Cleaning up app-owned storage
 
@@ -139,6 +148,16 @@ The runtime clears the keys and values with [`removePersistentDomain(forName:)`]
 
 If deletion stops midway, the removal marker stays in place until the other files are gone. If the app exits after deleting the marker, `bootstrap()` removes the empty UUID directory on the next launch. An unmarked directory with data and missing metadata stays on disk and appears in `BootstrapReport.unreadable`.
 
+## Upgrading from 0.5.0
+
+`ContainerContext.task(key:mode:_:)` is gone, along with the dependency on swift-concurrency-task-manager. Keep a `Task`, or a task manager of your choice, in the object that starts the work.
+
+- Cancel the work and wait for it in `shutdown()`. The runtime used to do this before writing the removal marker. `shutdown()` runs after the marker, so finish anything that can veto retirement before calling `retire(_:)` or `replace(_:)`.
+- Do the same before throwing from `start()`, because a failed start skips `shutdown()`.
+- Check `containerContext.phase == .active` before starting work. `task` used to return `nil` for an inactive context.
+- Finish the app’s tasks before reopening or tearing down `TemporaryContainerStorage`. It no longer waits for them.
+- If your app imports `ConcurrencyTaskManager` itself, add the package to its own dependencies.
+
 ## Upgrading from 0.2.0
 
 Move the closure from `bootstrap(beforeRemoving:)` to the `beforeRemoving` argument of `ContainerRuntime.init` and call `bootstrap()`. The runtime retains the closure and supplies both the container ID and its resource name. Use the supplied name to avoid capturing the runtime. If cleanup only needs the ID, use `{ id, _ in … }`.
@@ -153,7 +172,7 @@ Remove the `keychainAccessGroup` argument and any reads of `BootstrapReport.orph
 
 ## Temporary storage for tests and previews
 
-`TemporaryContainerStorage` gives each test or preview its own temporary directory and preferences namespace. Keep the fixture alive across launches. Release the runtime before opening the next one or calling `tearDown()`. Both operations cancel and drain the previous launch's context tasks. Reopening keeps retained data and skips `shutdown()`, so the next runtime can simulate a relaunch.
+`TemporaryContainerStorage` gives each test or preview its own temporary directory and preferences namespace. Keep the fixture alive across launches. Release the runtime before opening the next one or calling `tearDown()`. Both operations close the previous launch's contexts. Finish the app's own tasks first. Reopening keeps retained data and skips `shutdown()`, so the next runtime can simulate a relaunch.
 
 ```swift
 @MainActor
@@ -182,7 +201,7 @@ func relaunch() async throws {
 
 Pass `beforeRemoving` to `storage.makeRuntime` to test cleanup on a simulated launch. The handler runs during `bootstrap()`. Teardown only removes the fixture's directory and the preferences suites used by its contexts.
 
-For a preview, keep one fixture and runtime in the preview's state owner across view updates. When the preview ends, release the runtime and call `tearDown()` from outside any context task. A live runtime or a drain in progress causes `makeRuntime` and `tearDown` to throw `.inUse`. Supply isolated credentials, networking and analytics through your factory.
+For a preview, keep one fixture and runtime in the preview's state owner across view updates. When the preview ends, release the runtime and call `tearDown()`. A live runtime causes `makeRuntime` and `tearDown` to throw `.inUse`. Supply isolated credentials, networking and analytics through your factory.
 
 ## Demo
 

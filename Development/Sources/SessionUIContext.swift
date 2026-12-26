@@ -67,6 +67,7 @@ final class SessionUIContext: ContainerInstance {
   }
 
   func shutdown() async throws {
+    await services.cancelSignIn()
     services.account = nil
   }
 
@@ -101,6 +102,8 @@ final class SessionServices {
 
   let modelContainer: ModelContainer
 
+  private var signInTask: Task<Void, any Error>?
+
   init(containerContext: ContainerContext<SessionUIContext.Configuration>) throws {
     self.containerContext = containerContext
     let store = ModelConfiguration(
@@ -130,20 +133,28 @@ final class SessionServices {
 
   /// Signs in and stores the account.
   ///
-  /// The container owns the work: if it retires first, the work is cancelled, nothing is stored,
-  /// and this throws `CancellationError`.
+  /// If the container retires first, nothing is stored and this throws `CancellationError`.
   func signIn(as account: String) async throws {
-    let task = containerContext.task(key: "signIn", mode: .cancelExisting) { [self] in
+    guard containerContext.phase == .active else {
+      throw CancellationError()
+    }
+    signInTask?.cancel()
+    let task = Task {
       try await authenticate()
       guard containerContext.phase == .active else {
         throw CancellationError()
       }
       self.account = account
     }
-    guard let task else {
-      throw CancellationError()
-    }
+    signInTask = task
     try await task.value
+  }
+
+  /// Retirement calls this before erasing the account, so a late sign-in cannot store it again.
+  func cancelSignIn() async {
+    signInTask?.cancel()
+    _ = await signInTask?.result
+    signInTask = nil
   }
 
   /// Simulates a slow server call.
