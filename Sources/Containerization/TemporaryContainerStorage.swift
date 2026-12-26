@@ -10,7 +10,7 @@ public final class TemporaryContainerStorage {
 
   /// An operation that cannot run in the fixture's current state.
   public enum Error: Swift.Error, Equatable {
-    /// A runtime still owns the storage or the previous launch is draining work.
+    /// A runtime still owns the storage.
     case inUse
     /// Teardown has already removed this storage.
     case removed
@@ -19,8 +19,7 @@ public final class TemporaryContainerStorage {
   private let root: ContainerRootDirectory
   private weak var runtime: AnyObject?
   private var domains: Set<String> = []
-  private var closeContexts: (@MainActor () async -> Void)?
-  private var isClosing = false
+  private var closeContexts: (@MainActor () -> Void)?
   private var isRemoved = false
 
   /// Creates a private temporary directory and a matching unique namespace.
@@ -39,14 +38,14 @@ public final class TemporaryContainerStorage {
 
   /// Opens a new launch. Call `bootstrap()` on the returned runtime to restore retained entries.
   ///
-  /// Reopening cancels and drains the previous launch's context tasks. It preserves files
-  /// and preferences without retiring containers or calling `shutdown()`.
+  /// Reopening closes the previous launch's contexts. It preserves files and preferences
+  /// without retiring containers or calling `shutdown()`. Finish the app's own tasks first.
   /// Supply `beforeRemoving` to exercise app cleanup during this runtime's bootstrap attempts.
   public func makeRuntime<Instance: ContainerInstance>(
     beforeRemoving: (@Sendable (ContainerID, String) async throws -> Void)? = nil,
     makeInstance: @escaping @MainActor (ContainerContext<Instance.Configuration>) throws -> Instance
   ) async throws -> ContainerRuntime<Instance> {
-    try await finishLaunch()
+    try finishLaunch()
 
     var contexts: [ContainerContext<Instance.Configuration>] = []
     let runtime = ContainerRuntime<Instance>(
@@ -56,35 +55,30 @@ public final class TemporaryContainerStorage {
     ) { [self] context in
       // A throwing factory can already have written preferences.
       domains.insert(context.resourceName)
-      // A long-lived preview only needs to drain contexts that can still own work.
+      // A long-lived preview only needs to keep contexts that are still open.
       contexts.removeAll { $0.phase == .closed }
       contexts.append(context)
       return try makeInstance(context)
     }
     self.runtime = runtime
 
-    // Tasks can outlive the runtime even if they only captured a URL. Close admission
-    // everywhere before waiting for any individual task to finish.
+    // Tasks can outlive the runtime. Closing lets them see that the launch has ended.
     closeContexts = {
-      let open = contexts.filter { $0.phase != .closed }
-      for context in open {
+      for context in contexts where context.phase != .closed {
         context.beginClosing()
-      }
-      for context in open {
-        await context.waitForAll()
         context.finishClosing()
       }
     }
     return runtime
   }
 
-  /// Drains the last launch and removes only this fixture's files and preferences.
+  /// Closes the last launch and removes only this fixture's files and preferences.
   ///
-  /// Call this from outside the contexts' tasks, including after a failed start.
+  /// Finish the app's own tasks first, so none of them writes after the files are gone.
   /// Repeated calls after successful teardown do nothing.
   public func tearDown() async throws {
     guard !isRemoved else { return }
-    try await finishLaunch()
+    try finishLaunch()
 
     do {
       try FileManager.default.removeItem(at: root.url)
@@ -98,14 +92,12 @@ public final class TemporaryContainerStorage {
     isRemoved = true
   }
 
-  private func finishLaunch() async throws {
+  private func finishLaunch() throws {
     guard !isRemoved else { throw Error.removed }
-    guard runtime == nil, !isClosing else { throw Error.inUse }
+    guard runtime == nil else { throw Error.inUse }
 
-    isClosing = true
-    await closeContexts?()
+    closeContexts?()
     closeContexts = nil
-    isClosing = false
   }
 
 }
