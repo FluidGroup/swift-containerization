@@ -84,38 +84,20 @@ struct TemporaryContainerStorageTests {
   }
 
   @Test
-  func teardownWaitsForWorkAndPreventsReentry() async throws {
+  func teardownClosesTheContextsAndErasesTheirStorage() async throws {
     let storage = try TemporaryContainerStorage()
     let context: ContainerContext<String>
-    var resume: CheckedContinuation<Void, Never>?
     do {
       let runtime = try await storage.makeRuntime(makeInstance: Session.init)
       let entry = try await runtime.create("first")
       context = try #require(entry.instance).context
-      context.task {
-        await withCheckedContinuation { resume = $0 }
-        #expect(Task.isCancelled)
-      }
-      while resume == nil {
-        await Task.yield()
-      }
     }
+    #expect(context.phase == .active)
 
-    let teardown = Task { try await storage.tearDown() }
-    while context.phase == .active {
-      await Task.yield()
-    }
-    #expect(context.phase == .closing)
-    #expect(FileManager.default.fileExists(atPath: context.directory.path))
-    await #expect(throws: TemporaryContainerStorage.Error.inUse) {
-      try await storage.makeRuntime(makeInstance: Session.init)
-    }
-    await #expect(throws: TemporaryContainerStorage.Error.inUse) {
-      try await storage.tearDown()
-    }
-    resume?.resume()
-    try await teardown.value
+    try await storage.tearDown()
+
     #expect(context.phase == .closed)
+    #expect(context.ifActive { true } == nil)
     #expect(!FileManager.default.fileExists(atPath: context.directory.path))
   }
 

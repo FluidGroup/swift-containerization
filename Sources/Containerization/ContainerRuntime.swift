@@ -17,12 +17,13 @@ public protocol ContainerInstance: AnyObject, Sendable {
   /// Begins the instance's work, such as restoring a signed-in account. The instance becomes
   /// `running` only after it returns.
   ///
-  /// On failure the runtime cancels and drains context tasks without calling `shutdown()`.
-  /// Clean up any other partial setup before throwing. A new container is discarded.
+  /// On failure the runtime closes the context without calling `shutdown()`. Cancel and await
+  /// any tasks and undo other partial setup before throwing. A new container is discarded.
   /// A restored one stays available for another build.
   func start() async throws
 
-  /// Cleans up a started instance after its tasks finish and the runtime marks it for removal.
+  /// Cleans up a started instance after the runtime marks it for removal.
+  /// Cancel the instance's tasks and wait for them here. The runtime doesn't track them.
   /// Perform any saves that must be able to stop retirement before calling `retire` or `replace`.
   ///
   /// Throwing leaves the container unavailable. Retrying retirement calls this method again on
@@ -102,7 +103,7 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
     /// Where the instance is in its life. Observe it to show a container's state.
     public fileprivate(set) var phase: Phase = .idle
 
-    /// The context handed to the instance being built or running, kept so retirement can close and drain it.
+    /// The context handed to the instance being built or running, kept so retirement can close it.
     /// `nil` before the first build and after a failed one.
     @ObservationIgnored fileprivate var context: ContainerContext<Configuration>?
     /// The build or the retirement in flight, or `nil` when neither runs. Never both, because retirement takes over a build.
@@ -388,16 +389,16 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
   /**
    Ends a container for good. Its storage is erased by `bootstrap()` at the next launch.
 
-   1. Closes admission, cancels context tasks, and waits for them to finish.
+   1. Closes the context, and waits for a build in progress to finish.
    2. Marks the container for removal. Until this succeeds, a failure reopens the context.
    3. Calls `shutdown()` on the running instance and removes the entry on success.
 
-   If shutdown throws, the entry stays in `.shutdownFailed` and rejects work. Call this
+   If shutdown throws, the entry stays in `.shutdownFailed`. Call this
    method again to retry shutdown on the same instance. The next launch skips restoration.
 
    Concurrent callers share one attempt. Cancelling the initiating task cancels that attempt.
    Once marked, cancellation cannot undo retirement.
-   Call this from outside the context's own tasks, since it waits for those tasks to finish.
+   Call this from outside any task that `shutdown()` waits for.
    Retiring an unknown container does nothing.
    */
   public func retire(_ id: ContainerID) async throws {
@@ -549,13 +550,11 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
           return instance
         } catch {
           // The failed build owns cleanup. A retirement already in progress closed
-          // admission, and a later one will wait for this build to finish.
+          // the context, and a later one will wait for this build to finish.
           entry.context = nil
           if case .starting = entry.phase {
             context.beginClosing()
           }
-
-          await context.waitForAll()
           context.finishClosing()
 
           if origin == .created {
@@ -644,8 +643,6 @@ public final class ContainerRuntime<Instance: ContainerInstance> {
         resumePhase = .failed(error)
       }
     }
-
-    await entry.context?.waitForAll()
 
     do {
       try Task.checkCancellation()

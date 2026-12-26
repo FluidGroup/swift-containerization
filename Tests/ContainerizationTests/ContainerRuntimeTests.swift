@@ -392,7 +392,6 @@ final class ContainerRuntimeTests {
     let retry = try await runtime.instance(for: id)
     #expect(retry.context.phase == .active)
     #expect(failed.phase == .closed)
-    #expect(failed.task {} == nil)
     #expect(failed.ifActive { true } == nil)
   }
 
@@ -459,27 +458,18 @@ final class ContainerRuntimeTests {
   }
 
   @Test
-  func retirementDrainsWorkAndTheNextLaunchErasesStorage() async throws {
+  func retirementClosesTheContextAndTheNextLaunchErasesStorage() async throws {
     let runtime = makeRuntime()
     let session = try await create(.init(environment: "production"), in: runtime)
     let context = session.context
     let container = context.directory.deletingLastPathComponent()
     context.defaults.set(1, forKey: "count")
-    let probe = WorkProbe()
 
-    context.task {
-      await probe.start()
-      try? await Task.sleep(for: .seconds(60))
-      await probe.finish()
-    }
-    await probe.waitUntilStarted()
     try await runtime.retire(context.id)
 
-    #expect(await probe.isFinished)
     #expect(session.didShutdown)
     #expect(context.phase == .closed)
     #expect(context.ifActive { true } == nil)
-    #expect(context.task {} == nil)
     #expect(runtime.entries.isEmpty)
     #expect(FileManager.default.fileExists(atPath: context.directory.path))
     #expect(context.defaults.integer(forKey: "count") == 1)
@@ -500,22 +490,13 @@ final class ContainerRuntimeTests {
     let entry = try await runtime.create(.init(environment: "staging"))
     let original = try #require(entry.instance.map(ObjectIdentifier.init))
     let context = try #require(entry.instance?.context)
-    let probe = WorkProbe()
     context.defaults.set(7, forKey: "count")
-    context.task {
-      await probe.start()
-      try? await Task.sleep(for: .seconds(60))
-      await probe.finish()
-    }
-    await probe.waitUntilStarted()
 
     let store = PersistentContainerStore(rootDirectory: root)
     Session.onShutdown = { closing in
-      #expect(await probe.isFinished)
       #expect(try store.list().isEmpty)
       #expect(closing.context.phase == .closing)
       #expect(closing.context.ifActive { true } == nil)
-      #expect(closing.context.task {} == nil)
       throw Session.ShutdownFailure()
     }
 
@@ -534,7 +515,6 @@ final class ContainerRuntimeTests {
     #expect(entry.instance == nil)
     #expect(context.phase == .shutdownFailed)
     #expect(context.ifActive { true } == nil)
-    #expect(context.task {} == nil)
     await #expect {
       try await runtime.instance(for: context.id)
     } throws: { error in
@@ -664,8 +644,6 @@ final class ContainerRuntimeTests {
     #expect(context.phase == .active)
     #expect(runtime.entry(for: context.id)?.instance === session)
     #expect(context.ifActive { true } == true)
-    let work = try #require(context.task { 42 })
-    #expect(try await work.value == 42)
 
     try FileManager.default.removeItem(at: marker)
     try await runtime.retire(context.id)
@@ -698,45 +676,6 @@ final class ContainerRuntimeTests {
       #expect(context.defaults.object(forKey: "built") == nil)
     }
     #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
-  }
-
-  @Test
-  func dropIfBusyKeepsTheFirstTaskForTheKey() async throws {
-    let runtime = makeRuntime()
-    let context = try await create(.init(environment: "production"), in: runtime).context
-
-    // Both submissions happen before the main actor can run the first operation.
-    let first = context.task(key: "refresh") { @MainActor in 1 }
-    let duplicate = context.task(key: "refresh", mode: .discardIfBusy) {
-      Issue.record("The duplicate refresh should never run.")
-    }
-
-    #expect(try await first?.value == 1)
-    await #expect(throws: CancellationError.self) {
-      try await duplicate?.value
-    }
-  }
-
-  @Test
-  func retirementAwaitsWorkThatNewerWorkReplaced() async throws {
-    let runtime = makeRuntime()
-    let context = try await create(.init(environment: "production"), in: runtime).context
-    let probe = WorkProbe()
-
-    context.task(key: "load", mode: .cancelExisting) {
-      await probe.start()
-      // Ignores cancellation, as a call into an SDK might.
-      await Task.detached {
-        try? await Task.sleep(for: .milliseconds(200))
-      }.value
-      await probe.finish()
-    }
-    await probe.waitUntilStarted()
-    context.task(key: "load", mode: .cancelExisting) {
-    }
-    try await runtime.retire(context.id)
-
-    #expect(await probe.isFinished)
   }
 
   @Test
@@ -775,30 +714,19 @@ final class ContainerRuntimeTests {
     #expect(relaunched.entries.isEmpty)
   }
 
-  @Test(arguments: [true, false])
-  func failedStartAndRetirementCloseTheContextOnce(retireFirst: Bool) async throws {
+  @Test
+  func failedStartAndRetirementCloseTheContextOnce() async throws {
     let runtime = makeRuntime()
-    Session.holdsStart = retireFirst
-    var pendingWork: CheckedContinuation<Void, Never>?
+    Session.holdsStart = true
     var failedContext: ContainerContext<Session.Configuration>?
     Session.onStart = { session in
       failedContext = session.context
-      if !retireFirst {
-        // Keep the failed build draining while retirement takes it over.
-        session.context.task {
-          await withCheckedContinuation { pendingWork = $0 }
-          #expect(Task.isCancelled)
-        }
-        while pendingWork == nil {
-          await Task.yield()
-        }
-      }
     }
 
     let creation = Task {
       try await runtime.create(.init(environment: "production", failsToBuild: true))
     }
-    while retireFirst ? Session.pendingStart == nil : failedContext?.phase != .closing {
+    while Session.pendingStart == nil {
       await Task.yield()
     }
 
@@ -810,7 +738,6 @@ final class ContainerRuntimeTests {
       await Task.yield()
     }
     Session.pendingStart?.resume()
-    pendingWork?.resume()
 
     await #expect(throws: Session.BuildFailure.self) {
       try await creation.value
@@ -952,28 +879,29 @@ final class ContainerRuntimeTests {
   @Test
   func cancellingTheFirstReplacementBeforeMarkingAllowsRetry() async throws {
     let runtime = makeRuntime()
-    let session = try await create(.init(environment: "production"), in: runtime)
-    let id = session.context.id
-    var work: CheckedContinuation<Void, Never>?
-    session.context.task { @MainActor in
-      await withCheckedContinuation { work = $0 }
-    }
-    while work == nil {
+    // A build in progress holds retirement before it marks the container.
+    Session.holdsStart = true
+    let creation = Task { try await runtime.create(.init(environment: "production")) }
+    while Session.pendingStart == nil {
       await Task.yield()
     }
+    let entry = try #require(runtime.entries.first)
+    let id = entry.id
     let first = Task { try await runtime.replace(id) }
-    while session.context.phase == .active {
+    while !isRetiring(entry.phase) {
       await Task.yield()
     }
 
     Task {
       first.cancel()
-      work?.resume()
+      Session.holdsStart = false
+      Session.pendingStart?.resume()
     }
     await #expect(throws: CancellationError.self) { try await runtime.replace(id) }
     await #expect(throws: CancellationError.self) { try await first.value }
+    _ = try? await creation.value
+    let session = try #require(entry.instance)
     #expect(session.context.phase == .active)
-    #expect(runtime.entry(for: id)?.instance === session)
     let replacement = try await runtime.replace(id)
     #expect(runtime.entries.map(\.id) == [replacement.id])
   }
@@ -1336,27 +1264,6 @@ private actor RemovalProbe {
   func resumeRemoval() {
     pending?.resume()
     pending = nil
-  }
-
-}
-
-private actor WorkProbe {
-
-  private(set) var isFinished = false
-  private var hasStarted = false
-
-  func start() {
-    hasStarted = true
-  }
-
-  func waitUntilStarted() async {
-    while !hasStarted {
-      await Task.yield()
-    }
-  }
-
-  func finish() {
-    isFinished = true
   }
 
 }
