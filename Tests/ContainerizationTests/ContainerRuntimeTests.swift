@@ -326,6 +326,52 @@ final class ContainerRuntimeTests {
   }
 
   @Test
+  func creationSucceedsWhenStartAlreadyRemovedThePreparingMarker() async throws {
+    Session.onStart = { session in
+      let container = session.context.directory.deletingLastPathComponent()
+      try FileManager.default.removeItem(at: container.appending(path: "preparing"))
+    }
+    let id = try await makeRuntime().create(.init(environment: "production")).id
+    let relaunched = makeRuntime()
+    try await relaunched.bootstrap()
+    #expect(relaunched.entry(for: id) != nil)
+  }
+
+  @Test
+  func preparingMarkerRemovalSucceedsOnTheThirdAttempt() throws {
+    let runtime = makeRuntime()
+    var attempts = 0
+    try runtime.removePreparingMarker(for: ContainerID(UUID())) { _ in
+      attempts += 1
+      if attempts < 3 { throw POSIXError(.EBUSY) }
+    }
+    #expect(attempts == 3)
+  }
+
+  @Test
+  func preparingMarkerRemovalPropagatesTheLastErrorAfterThreeAttempts() {
+    let runtime = makeRuntime()
+    var attempts = 0
+    #expect {
+      try runtime.removePreparingMarker(for: ContainerID(UUID())) { _ in
+        attempts += 1
+        throw POSIXError(attempts < 3 ? .EBUSY : .EIO)
+      }
+    } throws: { error in
+      (error as? POSIXError)?.code == .EIO
+    }
+    #expect(attempts == 3)
+  }
+
+  @Test
+  func aMissingContainerDoesNotCountAsSuccessfulMarkerRemoval() throws {
+    let runtime = makeRuntime()
+    #expect(throws: (any Error).self) {
+      try runtime.removePreparingMarker(for: ContainerID(UUID()))
+    }
+  }
+
+  @Test
   func aFailedCreationSkipsShutdownAndTheNextLaunchErasesTheContainer() async throws {
     let runtime = makeRuntime()
 
